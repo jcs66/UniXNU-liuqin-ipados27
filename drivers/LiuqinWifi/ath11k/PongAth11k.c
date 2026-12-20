@@ -138,6 +138,13 @@ int nw_wifi_step(void)
     if (frames != nw_wifi_stats.frames) rx_flush();
     return frames != nw_wifi_stats.frames || nw_sta_tx_pending() || lx_next_wait_ms(1000) == 0;
 }
+unsigned nw_wifi_next_wait_ms(unsigned maximum)
+{
+    if (!running || firmware_error) return maximum;
+    unsigned wait = lx_next_wait_ms(maximum);
+    return wait > maximum ? maximum : wait;
+}
+
 void nw_wifi_stop(void)
 {
     if (!running) return;

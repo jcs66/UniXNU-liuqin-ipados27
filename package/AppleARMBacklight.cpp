@@ -135,7 +135,7 @@ class ShengBacklight : public IOService {
     OSDeclareDefaultStructors(ShengBacklight)
     // What one engine is doing: reading the level at start, then writing LSB and MSB of the newest level asked for.
     enum Step : uint8_t {StepNone, StepReadLsb, StepReadMsb, StepReadBlEn, StepWriteLsb, StepWriteMsb, StepWriteBlEn};
-    struct Engine {GeniI2c bus; Step step; bool started, usable; bool blEnKnown; uint8_t lsb, blEnInit; int8_t blEnWritten, sendingBlEn; int32_t written; uint32_t sending; uint64_t deadline;};
+    struct Engine {GeniI2c bus; Step step; bool started, usable; bool blEnKnown; uint8_t lsb, blEnInit, blEnRetries; int8_t blEnWritten, sendingBlEn; int32_t written; uint32_t sending; uint64_t deadline;};
     Engine engine[2] = {};
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *fade = nullptr, *tick = nullptr, *attachTimer = nullptr, *request = nullptr, *lid = nullptr, *wake = nullptr;
@@ -156,7 +156,7 @@ class ShengBacklight : public IOService {
         if (!e.started) {e.step = StepReadLsb; rc = geni_i2c_start_read(&e.bus, kBrtLsb);}
         else if (e.written != (int32_t)target) {
             e.sending = target;
-            if (e.sending > 0 && e.blEnKnown && e.blEnWritten != 1) {
+            if (e.sending > 0 && e.blEnKnown && e.blEnWritten != 1 && e.blEnRetries < 3) {
                 e.sendingBlEn = 1;
                 e.step = StepWriteBlEn;
                 rc = geni_i2c_start_write(&e.bus, kBlEn, (uint8_t)(e.blEnInit | kBlEnBit));
@@ -165,7 +165,7 @@ class ShengBacklight : public IOService {
                 rc = geni_i2c_start_write(&e.bus, kBrtLsb, (uint8_t)(target & 7));
             }
         }
-        else if (e.blEnKnown && (int)e.blEnWritten != (target > 0 ? 1 : 0)) {
+        else if (e.blEnKnown && (int)e.blEnWritten != (target > 0 ? 1 : 0) && e.blEnRetries < 3) {
             const int8_t wantEn = target > 0 ? 1 : 0;
             const uint8_t val = wantEn ? (uint8_t)(e.blEnInit | kBlEnBit) : (uint8_t)(e.blEnInit & (uint8_t)(~kBlEnBit));
             e.sendingBlEn = wantEn;
@@ -228,13 +228,21 @@ class ShengBacklight : public IOService {
         case StepWriteBlEn:
             if (ok) {
                 e.blEnWritten = e.sendingBlEn;
+                e.blEnRetries = 0;
+                const uint8_t val = e.sendingBlEn ? (uint8_t)(e.blEnInit | kBlEnBit) : (uint8_t)(e.blEnInit & (uint8_t)(~kBlEnBit));
+                IOLog("liuqin backlight: BL_EN -> %d (reg=0x%02x tgt=%u)\n", (int)e.sendingBlEn, (unsigned)val, target);
                 if (e.sendingBlEn == 1 && e.written != (int32_t)target) {
                     e.sending = target;
                     rc = geni_i2c_start_write(&e.bus, kBrtLsb, (uint8_t)(target & 7));
                     e.step = StepWriteLsb;
                 }
             } else {
-                e.blEnWritten = e.sendingBlEn;
+                if (++e.blEnRetries < 3) {
+                    e.blEnWritten = -1;
+                } else {
+                    e.blEnWritten = e.sendingBlEn;
+                    IOLog("liuqin backlight: BL_EN -> %d gave up after %u fails\n", (int)e.sendingBlEn, (unsigned)e.blEnRetries);
+                }
             }
             break;
         default:
@@ -326,7 +334,10 @@ class ShengBacklight : public IOService {
             if (self->published) self->setLevel(self->level);
             return;
         }
-        if (!self->darkWatch || self->level != 0) {self->darkWatch = false; return;}
+        if (!self->darkWatch || self->level != 0 || __atomic_load_n(&gDisplayBlanked, __ATOMIC_ACQUIRE) != 0) {
+            self->darkWatch = false;
+            return;
+        }
         bool counted = false;
         const uint32_t frames = shownFrames(counted);
         if (!counted) {self->darkWatch = false; return;}
@@ -334,7 +345,7 @@ class ShengBacklight : public IOService {
         absolutetime_to_nanoseconds(now() - self->darkSince, &ns);
         if (ns < 600ull * NSEC_PER_MSEC) {
             self->darkFrames = frames;
-            sender->setTimeoutMS(50);
+            sender->setTimeoutMS(250);
             return;
         }
         if (frames - self->darkFrames >= 2) {
@@ -347,7 +358,7 @@ class ShengBacklight : public IOService {
                   frames - self->darkFrames, restore);
             return;
         }
-        sender->setTimeoutMS(50);
+        sender->setTimeoutMS(250);
     }
     // Attaching the two lines, retried while the GIC driver is not up yet; the engines keep working by polling meanwhile.
     static void attachFired(OSObject *owner, IOTimerEventSource *sender) {
@@ -390,21 +401,31 @@ class ShengBacklight : public IOService {
     }
 #endif
     void setLevel(uint32_t value) {
+        const bool blanked = __atomic_load_n(&gDisplayBlanked, __ATOMIC_ACQUIRE) != 0;
         if (value > 0) {
             lastLitLevel = value;
             darkWatch = false;
         } else if (published) {
-            bool counted = false;
-            darkFrames = shownFrames(counted);
-            darkSince = now();
-            if (counted && wake) {
-                darkWatch = true;
-                wake->setTimeoutMS(100);
+            if (blanked) {
+                darkWatch = false;
+                if (wake && !__atomic_load_n(&gWaking, __ATOMIC_ACQUIRE)) wake->cancelTimeout();
+            } else {
+                bool counted = false;
+                darkFrames = shownFrames(counted);
+                darkSince = now();
+                if (counted && wake) {
+                    darkWatch = true;
+                    wake->setTimeoutMS(250);
+                }
             }
         }
-        const bool blanked = __atomic_load_n(&gDisplayBlanked, __ATOMIC_ACQUIRE) != 0;
-        target = lid_backlight_level(value, lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0 || blanked,
+        const uint32_t nextTarget = lid_backlight_level(value, lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0 || blanked,
                                                               __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0));
+        if ((nextTarget > 0) != (target > 0)) {
+            engine[0].blEnRetries = 0;
+            engine[1].blEnRetries = 0;
+        }
+        target = nextTarget;
         kick(0); kick(1);
         armTick();
     }
@@ -539,9 +560,10 @@ class ShengBacklight : public IOService {
         publish(level);
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
-        IOLog("liuqin backlight: published st=%d lvl=%u read=%d cfg=0x%x err=%d\n",
+        IOLog("liuqin backlight: published st=%d lvl=%u read=%d cfg=0x%x err=%d bl_en=%d/0x%02x\n",
               native_backlight_stats[0], level, native_backlight_stats[3],
-              (unsigned)native_backlight_stats[7], native_backlight_stats[9]);
+              (unsigned)native_backlight_stats[7], native_backlight_stats[9],
+              engine[0].blEnKnown ? (int)engine[0].blEnWritten : -1, (unsigned)engine[0].blEnInit);
         // A lid closed before the service was up: the panel goes dark now, with the level read kept as the one shown.
         if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) || __atomic_load_n(&gDisplayBlanked, __ATOMIC_ACQUIRE)) setLevel(level);
     }
@@ -574,7 +596,7 @@ public:
             native_backlight_stats[7 + i] = (int32_t)config;
             engine[i].started = !engine[i].usable;
             engine[i].written = -1;
-            engine[i].blEnInit = 0; engine[i].blEnKnown = false; engine[i].blEnWritten = -1; engine[i].sendingBlEn = 0;
+            engine[i].blEnInit = 0; engine[i].blEnRetries = 0; engine[i].blEnKnown = false; engine[i].blEnWritten = -1; engine[i].sendingBlEn = 0;
             if (!engine[i].usable) native_backlight_stats[3 + i] = -1;
         }
         if (!engine[0].usable && !engine[1].usable) return false;
@@ -658,6 +680,10 @@ extern "C" void sheng_display_standby_notify(bool off) {
     if (__atomic_exchange_n(&gDisplayBlanked, next, __ATOMIC_ACQ_REL) == next) return;
     IOLog("liuqin backlight: display %s, panel %s\n", off ? "blanked" : "active", off ? "dark" : "restored");
     if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
+}
+
+extern "C" int sheng_display_is_blanked(void) {
+    return __atomic_load_n(&gDisplayBlanked, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
 }
 
 // Called by BacklightProbe.cpp once this file's classes are registered (its static initializer runs between preModLoad and postModLoad).
