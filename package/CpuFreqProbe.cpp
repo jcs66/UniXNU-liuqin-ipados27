@@ -162,6 +162,13 @@ void voteL3() {
     gL3.votedKHz = khz;
 }
 
+void voteL3Min() {
+    uint32_t khz = lutKHz(rd32(gL3.va, kRegFreqLut));
+    wr32(gL3.va, kRegL3Vote, 0u);
+    gL3.voted = 0;
+    gL3.votedKHz = khz;
+}
+
 void refreshRow() {
     char *out = native_cpufreq_row;
     const size_t cap = sizeof(native_cpufreq_row);
@@ -316,8 +323,7 @@ void governorThread(void *, wait_result_t) {
             if (d > 0) {
                 quiet[d] = busy[d] < 100 ? quiet[d] + 1 : 0;
                 if (screenOff) {
-                    const unsigned cap = l.count > 3 ? l.count / 3 : 0;
-                    if (want > cap) want = cap;
+                    want = 0;
                 } else if (boost) want = l.count - 1;
                 else if (quiet[d] < 12)
                     while (want + 1 < l.count && l.khz[want] * 2 < l.khz[l.count - 1]) ++want;
@@ -339,6 +345,10 @@ void governorThread(void *, wait_result_t) {
             rec.vote_mhz[d] = (uint16_t)(l.khz[cur[d]] / 1000);
             rec.state_mhz[d] = (uint16_t)((rd32(w.va, kRegDomainState) & 0xff) * kXoKHz / 1000);
             rec.busy_pm[d] = (uint16_t)busy[d];
+        }
+        if (gL3.va && gMode >= 3 && (rd32(gL3.va, kRegEnable) & 1)) {
+            if (screenOff && gL3.voted != 0) voteL3Min();
+            else if (!screenOff && gL3.voted <= 0) voteL3();
         }
         IOLockUnlock(gLock);
         if (native_cpufreq_rec *ring = native_cpufreq_ring) {
