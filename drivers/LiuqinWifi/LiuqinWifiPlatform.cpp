@@ -29,6 +29,7 @@ void sheng_wifi_net_start(const uint8_t mac[6]);
 void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
 int nw_wifi_firmware_error(void);
 unsigned nw_wifi_next_wait_ms(unsigned maximum) __attribute__((weak_import));
+int nw_wifi_apply_ps(int enable) __attribute__((weak_import));
 int sheng_display_is_blanked(void) __attribute__((weak_import));
 int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks) __attribute__((weak_import));
 int sheng_modem_file_read(const char *relpath, uint8_t **out_data, size_t *out_size) __attribute__((weak_import));
@@ -737,6 +738,23 @@ void worker(void *,wait_result_t) {
      void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);if(!handle)goto done;
      native_wifi_net_static_init();if(OSMetaClass::postModLoad(handle)!=kIOReturnSuccess)goto done;
      sheng_wifi_net_start(st.mac);log(6,"QCA6490 station ready; starting actual scan");nw_wifi_scan(nullptr,0);
+    }
+   }
+   {
+    static uint64_t blankSince;
+    const bool blanked = (&sheng_display_is_blanked != nullptr) && sheng_display_is_blanked() != 0;
+    if (!blanked) {
+     blankSince = 0;
+     if (net && &nw_wifi_apply_ps != nullptr) {
+      int r = nw_wifi_apply_ps(0);
+      native_wifi_stats[13] = (r == 0) ? 0 : r;
+     }
+    } else {
+     if (!blankSince) blankSince = now();
+     if (net && st.state == NW_STA_UP && (now() - blankSince) >= 2000 && &nw_wifi_apply_ps != nullptr) {
+      int r = nw_wifi_apply_ps(1);
+      native_wifi_stats[13] = (r == 0) ? 1 : r;
+     }
     }
    }
    if (busy < 0) {

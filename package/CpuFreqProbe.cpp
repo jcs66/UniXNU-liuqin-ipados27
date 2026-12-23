@@ -347,8 +347,8 @@ void governorThread(void *, wait_result_t) {
             rec.busy_pm[d] = (uint16_t)busy[d];
         }
         if (gL3.va && gMode >= 3 && (rd32(gL3.va, kRegEnable) & 1)) {
-            if (screenOff && gL3.voted != 0) voteL3Min();
-            else if (!screenOff && gL3.voted <= 0) voteL3();
+            if (screenOff && gL3.voted != 0) {voteL3Min(); refreshRow();}
+            else if (!screenOff && gL3.voted <= 0) {voteL3(); refreshRow();}
         }
         IOLockUnlock(gLock);
         if (native_cpufreq_rec *ring = native_cpufreq_ring) {

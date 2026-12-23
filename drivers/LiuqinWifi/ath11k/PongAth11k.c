@@ -11,6 +11,7 @@
 #include <net/mac80211.h>
 #include "core.h"
 #include "debug.h"
+#include "wmi.h"
 #include <linux/mhi.h>
 
 int pong_ath11k_pci_init(void);
@@ -143,6 +144,56 @@ unsigned nw_wifi_next_wait_ms(unsigned maximum)
     if (!running || firmware_error) return maximum;
     unsigned wait = lx_next_wait_ms(maximum);
     return wait > maximum ? maximum : wait;
+}
+
+static int applied_sta_ps = -1;
+int nw_wifi_apply_ps(int enable)
+{
+    if (!running || firmware_error) return 0;
+    struct ieee80211_hw *hw = nw_wifi_hw();
+    if (!hw || !hw->priv) return 0;
+    struct ath11k *ar = hw->priv;
+    if (!ar->ab || !ar->ab->hw_params.supports_sta_ps ||
+        !test_bit(ATH11K_FLAG_REGISTERED, &ar->ab->dev_flags))
+        return 0;
+    const int want = enable ? 1 : 0;
+    struct ath11k_vif *arvif = NULL;
+    bool any_assoc = false;
+    int last_ret = 0;
+    mutex_lock(&ar->conf_mutex);
+    list_for_each_entry(arvif, &ar->arvifs, list) {
+        if (!arvif->vif || arvif->vif->type != NL80211_IFTYPE_STATION)
+            continue;
+        if (!arvif->is_started || !arvif->vif->cfg.assoc)
+            continue;
+        any_assoc = true;
+        if (applied_sta_ps == want && arvif->ps == (bool)want)
+            continue;
+        if (want) {
+            int r = ath11k_wmi_set_sta_ps_param(ar, arvif->vdev_id,
+                                                WMI_STA_PS_PARAM_INACTIVITY_TIME, 100);
+            if (r) {
+                lx_log(4, "ath11k: sta ps inactivity_time failed vdev=%u ret=%d",
+                       arvif->vdev_id, r);
+                last_ret = r;
+                continue;
+            }
+        }
+        enum wmi_sta_ps_mode mode = want ? WMI_STA_PS_MODE_ENABLED : WMI_STA_PS_MODE_DISABLED;
+        int r = ath11k_wmi_pdev_set_ps_mode(ar, arvif->vdev_id, mode);
+        if (r) {
+            lx_log(4, "ath11k: sta ps %s failed vdev=%u ret=%d",
+                   want ? "enable" : "disable", arvif->vdev_id, r);
+            last_ret = r;
+        } else {
+            arvif->ps = (bool)want;
+            applied_sta_ps = want;
+            lx_log(6, "ath11k: sta ps %s vdev=%u", want ? "enabled" : "disabled", arvif->vdev_id);
+        }
+    }
+    mutex_unlock(&ar->conf_mutex);
+    if (!any_assoc) applied_sta_ps = -1;
+    return last_ret;
 }
 
 void nw_wifi_stop(void)
