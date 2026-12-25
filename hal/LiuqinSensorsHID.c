@@ -47,20 +47,56 @@ static Boolean (*pIOHIDVirtualServiceClientRemove)(IOHIDServiceClientRef);
 static Boolean (*pIOHIDVirtualServiceClientDispatchEvent)(IOHIDServiceClientRef, IOHIDEventRef);
 static void (*pIOHIDEventAppendEvent)(IOHIDEventRef, IOHIDEventRef, uint32_t);
 static void (*pIOHIDEventSetIntegerValue)(IOHIDEventRef, uint32_t, CFIndex);
+static void (*pIOHIDEventSetFloatValue)(IOHIDEventRef, uint32_t, double);
 static IOHIDEventRef (*pIOHIDEventCreateAccelerometerEvent)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
 static IOHIDEventRef (*pIOHIDEventCreateAmbientLightSensorEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t);
 static IOHIDEventRef (*pIOHIDEventCreateDeviceOrientationEventWithUsage)(CFAllocatorRef, uint64_t, uint32_t, uint32_t);
 static IOHIDEventRef (*pIOHIDEventCreateVendorDefinedEvent)(
     CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint8_t *, CFIndex, uint32_t);
+static IOHIDEventRef (*pIOHIDEventCreateDigitizerEvent)(
+    CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+    double, double, double, double, double, uint32_t, uint32_t, uint32_t);
+static IOHIDEventRef (*pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation)(
+    CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t,
+    double, double, double, double, double, double, double, double,
+    uint32_t, uint32_t, uint32_t);
+static IOHIDEventRef (*pIOHIDEventCreateGenericGestureEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t);
+static void (*pIOHIDEventSetPhase)(IOHIDEventRef, uint16_t);
 
 #define HID_CLIENT_SIMPLE            4
 #define HID_CLIENT_RATE_CONTROLLED   3
+#define HID_PAGE_DIGITIZER           0x0d
+#define HID_USAGE_STYLUS             0x20
 #define HID_PAGE_SENSOR              0x20
 #define HID_USAGE_DEVICE_ORIENTATION 0x8a
 #define HID_PAGE_APPLE_VENDOR        0xff00
 #define HID_USAGE_ACCELEROMETER      0x03
 #define HID_USAGE_AMBIENT_LIGHT      0x04
 #define FIELD_IS_BUILT_IN            0x4
+#define FIELD_DIGITIZER_Z            0xb0002
+#define FIELD_DIGITIZER_TOUCH        0xb0009
+#define FIELD_DIGITIZER_PRESSURE     0xb000a
+#define FIELD_DIGITIZER_MAJOR_RADIUS 0xb0014
+#define FIELD_DIGITIZER_MINOR_RADIUS 0xb0015
+#define FIELD_DIGITIZER_DISPLAY_INTEGRATED 0xb0019
+#define DIGITIZER_STYLUS             0
+#define DIGITIZER_HAND               3
+#define DIGITIZER_RANGE              0x1u
+#define DIGITIZER_TOUCH              0x2u
+#define DIGITIZER_POSITION           0x4u
+#define DIGITIZER_IDENTITY           0x20u
+#define DIGITIZER_ATTRIBUTE          0x40u
+#define DIGITIZER_TRANSDUCER_RANGE_OPT 0x10000u
+#define DIGITIZER_TRANSDUCER_TOUCH_OPT 0x20000u
+#define DIGITIZER_TRANSDUCER_DISPLAY_INTEGRATED_OPT 0x80000u
+#define LIUQIN_STYLUS_PATH_INDEX     11
+#define LIUQIN_STYLUS_MAX_FORCE      500.0f
+#define LIUQIN_STYLUS_MAX_HOVER_Z    12.0
+#define FIELD_GENERIC_GESTURE_TAP_COUNT 0x270001
+#define GENERIC_GESTURE_TYPE_TAP        0u
+#define GENERIC_GESTURE_TYPE_SQUEEZE    5u
+#define HID_EVENT_PHASE_BEGAN           1u
+#define HID_EVENT_PHASE_ENDED           4u
 
 struct virt_service {
     const char *label;
@@ -68,7 +104,9 @@ struct virt_service {
     CFMutableDictionaryRef properties;
     bool opened;
     bool is_orient;
+    bool is_stylus;
     int log_budget;
+    int copy_log_budget;
 };
 
 static struct liuqin_slpi_hid_diag g_diag;
@@ -969,6 +1007,133 @@ cf_int(int value)
     return CFNumberCreate(NULL, kCFNumberIntType, &value);
 }
 
+static CFNumberRef
+cf_double(double value)
+{
+    return CFNumberCreate(NULL, kCFNumberFloat64Type, &value);
+}
+
+/*
+ * BackBoardServices BKSHIDEventDigitizerAttributes hook for the virtual stylus (pathIndex == 11).
+ * UIKit computes UITouch.force = clamp(pressure / 120.0, 0, maximumForce / 120.0); when maximumForce
+ * is 0 (the default for a virtual service without hardware calibration), UIKit clamps every force
+ * sample to 0.0. Similarly, UIHoverEvent requires a non-zero maximumPositionZ to normalize zOffset.
+ * Scoping strictly to pathIndex == 11 leaves finger touch (paths 1..10) completely untouched.
+ */
+static SEL g_sel_path_attrs = NULL;
+static SEL g_sel_path_index = NULL;
+static SEL g_sel_max_force = NULL;
+static SEL g_sel_set_max_force = NULL;
+static SEL g_sel_max_pos_z = NULL;
+static SEL g_sel_set_max_pos_z = NULL;
+static SEL g_sel_count = NULL;
+static SEL g_sel_obj_at = NULL;
+static void (*g_orig_bks_set_path_attrs)(id, SEL, id) = NULL;
+static void (*g_orig_bks_set_max_force)(id, SEL, float) = NULL;
+static void (*g_orig_bks_set_max_pos_z)(id, SEL, double) = NULL;
+static int g_bks_attr_log_budget = 6;
+
+static bool
+is_stylus_attr(id self)
+{
+    if (!self || !g_sel_path_attrs || !g_sel_path_index || !g_sel_count || !g_sel_obj_at) {
+        return false;
+    }
+    id paths = ((id (*)(id, SEL))objc_msgSend)(self, g_sel_path_attrs);
+    if (!paths) {
+        return false;
+    }
+    unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(paths, g_sel_count);
+    for (unsigned long i = 0; i < n; ++i) {
+        id item = ((id (*)(id, SEL, unsigned long))objc_msgSend)(paths, g_sel_obj_at, i);
+        if (item && ((long (*)(id, SEL))objc_msgSend)(item, g_sel_path_index) == LIUQIN_STYLUS_PATH_INDEX) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void
+hook_bks_set_path_attrs(id self, SEL _cmd, id attrs)
+{
+    if (g_orig_bks_set_path_attrs) {
+        g_orig_bks_set_path_attrs(self, _cmd, attrs);
+    }
+    if (is_stylus_attr(self)) {
+        float mf = ((float (*)(id, SEL))objc_msgSend)(self, g_sel_max_force);
+        double mz = ((double (*)(id, SEL))objc_msgSend)(self, g_sel_max_pos_z);
+        if (__atomic_fetch_sub(&g_bks_attr_log_budget, 1, __ATOMIC_RELAXED) > 0) {
+            os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [pen-attr] path=11 orig maxF=%.2f maxZ=%.2f", mf, mz);
+        }
+        if ((mf < 50.0f || mf > 1000.0f) && g_orig_bks_set_max_force) {
+            g_orig_bks_set_max_force(self, g_sel_set_max_force, LIUQIN_STYLUS_MAX_FORCE);
+        }
+        if ((mz < 1.0 || mz > 50.0) && g_orig_bks_set_max_pos_z) {
+            g_orig_bks_set_max_pos_z(self, g_sel_set_max_pos_z, LIUQIN_STYLUS_MAX_HOVER_Z);
+        }
+    }
+}
+
+static void
+hook_bks_set_max_force(id self, SEL _cmd, float f)
+{
+    if ((f < 50.0f || f > 1000.0f) && is_stylus_attr(self)) {
+        f = LIUQIN_STYLUS_MAX_FORCE;
+    }
+    if (g_orig_bks_set_max_force) {
+        g_orig_bks_set_max_force(self, _cmd, f);
+    }
+}
+
+static void
+hook_bks_set_max_pos_z(id self, SEL _cmd, double z)
+{
+    if ((z < 1.0 || z > 50.0) && is_stylus_attr(self)) {
+        z = LIUQIN_STYLUS_MAX_HOVER_Z;
+    }
+    if (g_orig_bks_set_max_pos_z) {
+        g_orig_bks_set_max_pos_z(self, _cmd, z);
+    }
+}
+
+static void
+install_stylus_attr_hooks(void)
+{
+    Class attr_cls = objc_getClass("BKSHIDEventDigitizerAttributes");
+    if (!attr_cls) {
+        (void)dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_LAZY);
+        attr_cls = objc_getClass("BKSHIDEventDigitizerAttributes");
+    }
+    if (!attr_cls) {
+        os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [pen-attr] BKSHIDEventDigitizerAttributes missing");
+        return;
+    }
+    g_sel_path_attrs = sel_registerName("pathAttributes");
+    g_sel_path_index = sel_registerName("pathIndex");
+    g_sel_max_force = sel_registerName("maximumForce");
+    g_sel_set_max_force = sel_registerName("setMaximumForce:");
+    g_sel_max_pos_z = sel_registerName("maximumPositionZ");
+    g_sel_set_max_pos_z = sel_registerName("setMaximumPositionZ:");
+    g_sel_count = sel_registerName("count");
+    g_sel_obj_at = sel_registerName("objectAtIndex:");
+
+    unsigned mask = 0;
+    Method m = NULL;
+    if ((m = class_getInstanceMethod(attr_cls, sel_registerName("setPathAttributes:")))) {
+        g_orig_bks_set_path_attrs = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)hook_bks_set_path_attrs);
+        mask |= 1u << 0;
+    }
+    if ((m = class_getInstanceMethod(attr_cls, g_sel_set_max_force))) {
+        g_orig_bks_set_max_force = (void (*)(id, SEL, float))method_setImplementation(m, (IMP)hook_bks_set_max_force);
+        mask |= 1u << 1;
+    }
+    if ((m = class_getInstanceMethod(attr_cls, g_sel_set_max_pos_z))) {
+        g_orig_bks_set_max_pos_z = (void (*)(id, SEL, double))method_setImplementation(m, (IMP)hook_bks_set_max_pos_z);
+        mask |= 1u << 2;
+    }
+    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [pen-attr] BKSHIDEventDigitizerAttributes hooks mask=0x%x", mask);
+}
+
 static CFTypeRef
 service_copy_property(void *target, void *refcon, IOHIDServiceClientRef service, CFStringRef key)
 {
@@ -980,6 +1145,12 @@ service_copy_property(void *target, void *refcon, IOHIDServiceClientRef service,
     CFTypeRef val = s->properties ? CFDictionaryGetValue(s->properties, key) : NULL;
     if (val) CFRetain(val);
     pthread_mutex_unlock(&s->lock);
+    if (s->is_stylus && s->copy_log_budget > 0) {
+        s->copy_log_budget--;
+        char kbuf[96] = {0};
+        CFStringGetCString(key, kbuf, sizeof(kbuf), kCFStringEncodingUTF8);
+        os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [stylus] copyProperty %s -> %s", kbuf, val ? "hit" : "miss");
+    }
     return val;
 }
 
@@ -1202,7 +1373,498 @@ resolve_symbols(void)
         (__typeof__(pIOHIDEventCreateDeviceOrientationEventWithUsage))dlsym(RTLD_DEFAULT, "IOHIDEventCreateDeviceOrientationEventWithUsage");
     pIOHIDEventCreateVendorDefinedEvent =
         (__typeof__(pIOHIDEventCreateVendorDefinedEvent))dlsym(RTLD_DEFAULT, "IOHIDEventCreateVendorDefinedEvent");
+    pIOHIDEventCreateDigitizerEvent =
+        (__typeof__(pIOHIDEventCreateDigitizerEvent))dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerEvent");
+    pIOHIDEventSetFloatValue =
+        (__typeof__(pIOHIDEventSetFloatValue))dlsym(RTLD_DEFAULT, "IOHIDEventSetFloatValue");
+    pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation =
+        (__typeof__(pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation))dlsym(
+            RTLD_DEFAULT, "IOHIDEventCreateDigitizerStylusEventWithPolarOrientation");
+    pIOHIDEventCreateGenericGestureEvent =
+        (__typeof__(pIOHIDEventCreateGenericGestureEvent))dlsym(
+            RTLD_DEFAULT, "IOHIDEventCreateGenericGestureEvent");
+    pIOHIDEventSetPhase =
+        (__typeof__(pIOHIDEventSetPhase))dlsym(
+            RTLD_DEFAULT, "IOHIDEventSetPhase");
     return true;
+}
+
+static struct liuqin_pen_hid_diag g_pen_diag;
+
+static void
+push_pen_diag(void)
+{
+    (void)sysctlbyname(LIUQIN_SLPI_PEN_DIAG_SYSCTL, NULL, NULL, &g_pen_diag, sizeof(g_pen_diag));
+}
+
+static IOHIDServiceClientRef
+make_stylus_service(IOHIDEventSystemClientRef client)
+{
+    struct virt_service *made = calloc(1, sizeof(*made));
+    CFMutableDictionaryRef properties = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFMutableDictionaryRef pair = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFStringRef name = CFStringCreateWithCString(NULL, "Liuqin Stylus", kCFStringEncodingUTF8);
+    CFNumberRef page_num = cf_int(HID_PAGE_DIGITIZER);
+    CFNumberRef usage_num = cf_int(HID_USAGE_STYLUS);
+    CFNumberRef zero = cf_int(0);
+    CFArrayRef pairs = NULL;
+
+    if (!made || !properties || !pair || !name || !page_num || !usage_num || !zero) {
+        free(made);
+        if (properties) CFRelease(properties);
+        if (pair) CFRelease(pair);
+        if (name) CFRelease(name);
+        if (page_num) CFRelease(page_num);
+        if (usage_num) CFRelease(usage_num);
+        if (zero) CFRelease(zero);
+        return NULL;
+    }
+
+    CFDictionarySetValue(pair, CFSTR("DeviceUsagePage"), page_num);
+    CFDictionarySetValue(pair, CFSTR("DeviceUsage"), usage_num);
+    pairs = CFArrayCreate(NULL, (const void **)&pair, 1, &kCFTypeArrayCallBacks);
+    if (!pairs) {
+        free(made);
+        CFRelease(properties);
+        CFRelease(pair);
+        CFRelease(name);
+        CFRelease(page_num);
+        CFRelease(usage_num);
+        CFRelease(zero);
+        return NULL;
+    }
+
+    CFNumberRef max_pressure_num = cf_double((double)LIUQIN_STYLUS_MAX_FORCE);
+    CFNumberRef max_hover_num = cf_double(LIUQIN_STYLUS_MAX_HOVER_Z);
+    CFNumberRef surf_w = cf_int(148 * 65536);
+    CFNumberRef surf_h = cf_int(237 * 65536);
+    CFMutableDictionaryRef surf_dims = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (surf_dims && surf_w && surf_h) {
+        CFDictionarySetValue(surf_dims, CFSTR("Width"), surf_w);
+        CFDictionarySetValue(surf_dims, CFSTR("Height"), surf_h);
+    }
+
+    CFDictionarySetValue(properties, CFSTR("PrimaryUsagePage"), page_num);
+    CFDictionarySetValue(properties, CFSTR("PrimaryUsage"), usage_num);
+    CFDictionarySetValue(properties, CFSTR("DeviceUsagePage"), page_num);
+    CFDictionarySetValue(properties, CFSTR("DeviceUsage"), usage_num);
+    CFDictionarySetValue(properties, CFSTR("DeviceUsagePairs"), pairs);
+    CFDictionarySetValue(properties, CFSTR("Built-In"), kCFBooleanTrue);
+    CFDictionarySetValue(properties, CFSTR("DisplayIntegrated"), kCFBooleanTrue);
+    CFDictionarySetValue(properties, CFSTR("DigitizerCollectionDispatch"), kCFBooleanTrue);
+    if (max_pressure_num) CFDictionarySetValue(properties, CFSTR("AccurateMaxDigitizerPressureValue"), max_pressure_num);
+    if (max_hover_num) CFDictionarySetValue(properties, CFSTR("MaxHoverHeight"), max_hover_num);
+    if (surf_dims && surf_w && surf_h) CFDictionarySetValue(properties, CFSTR("SurfaceDimensions"), surf_dims);
+    CFDictionarySetValue(properties, CFSTR("Transport"), CFSTR("SPI"));
+    CFDictionarySetValue(properties, CFSTR("Manufacturer"), CFSTR("Liuqin"));
+    CFDictionarySetValue(properties, CFSTR("Product"), name);
+    CFDictionarySetValue(properties, CFSTR("VendorID"), zero);
+    CFDictionarySetValue(properties, CFSTR("ProductID"), zero);
+
+    made->label = "Liuqin Stylus";
+    pthread_mutex_init(&made->lock, NULL);
+    made->is_orient = false;
+    made->is_stylus = true;
+    made->log_budget = 25;
+    made->copy_log_budget = 40;
+    made->properties = properties;
+    if (max_pressure_num) CFRelease(max_pressure_num);
+    if (max_hover_num) CFRelease(max_hover_num);
+    if (surf_w) CFRelease(surf_w);
+    if (surf_h) CFRelease(surf_h);
+    if (surf_dims) CFRelease(surf_dims);
+    CFRelease(pair);
+    CFRelease(pairs);
+    CFRelease(name);
+    CFRelease(page_num);
+    CFRelease(usage_num);
+    CFRelease(zero);
+
+    IOHIDServiceClientRef service = NULL;
+    for (int attempt = 1; attempt <= 20; ++attempt) {
+        __atomic_store_n(&made->opened, false, __ATOMIC_RELEASE);
+        service = pIOHIDVirtualServiceClientCreateWithCallbacks(client, properties, &g_callbacks, NULL, made);
+        if (!service) {
+            sleep(1);
+            continue;
+        }
+        for (int tenths = 0; tenths < 30 && !__atomic_load_n(&made->opened, __ATOMIC_ACQUIRE); ++tenths) {
+            usleep(100000);
+        }
+        if (__atomic_load_n(&made->opened, __ATOMIC_ACQUIRE)) {
+            return service;
+        }
+        os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [pen] server did not open Stylus (attempt %d)", attempt);
+        pIOHIDVirtualServiceClientRemove(service);
+        CFRelease(service);
+        service = NULL;
+    }
+    return NULL;
+}
+
+static bool
+pen_polar(int8_t tilt_x, int8_t tilt_y, double *altitude, double *azimuth)
+{
+    if (tilt_x < -90 || tilt_x > 90 || tilt_y < -90 || tilt_y > 90) {
+        return false;
+    }
+    const double tx = (double)tilt_x * M_PI / 180.0;
+    const double ty = (double)tilt_y * M_PI / 180.0;
+    const double sx = sin(tx) * cos(ty);
+    const double sy = sin(ty) * cos(tx);
+    const double sz = cos(tx) * cos(ty);
+    *altitude = atan2(sz, hypot(sx, sy));
+    *azimuth = atan2(-sy, sx);
+    if (*azimuth < 0.0) {
+        *azimuth += 2.0 * M_PI;
+    }
+    return isfinite(*altitude) && isfinite(*azimuth);
+}
+
+static bool
+send_pen_event(IOHIDServiceClientRef stylus, const struct liuqin_pen_sample *cur, const struct liuqin_pen_sample *prev)
+{
+    if (!stylus || !pIOHIDEventCreateDigitizerEvent) {
+        return false;
+    }
+    uint32_t mask = 0;
+    if (!prev || cur->range != prev->range) mask |= DIGITIZER_RANGE;
+    if (!prev || cur->touch != prev->touch) mask |= DIGITIZER_TOUCH;
+    if (!prev || cur->x != prev->x || cur->y != prev->y) mask |= DIGITIZER_POSITION;
+    if (!prev || cur->pressure != prev->pressure || cur->tilt_x != prev->tilt_x || cur->tilt_y != prev->tilt_y) {
+        mask |= DIGITIZER_ATTRIBUTE;
+    }
+    if (cur->range && (!prev || !prev->range)) mask |= DIGITIZER_IDENTITY;
+    if (mask == 0) {
+        return true;
+    }
+
+    double nx = (double)cur->x / 17999.0;
+    double ny = (double)cur->y / 28799.0;
+    if (nx < 0.0) nx = 0.0; else if (nx > 1.0) nx = 1.0;
+    if (ny < 0.0) ny = 0.0; else if (ny > 1.0) ny = 1.0;
+    double pnorm = cur->touch ? ((double)cur->pressure / 2600.0) : 0.0;
+    if (pnorm > 1.0) pnorm = 1.0;
+    const double pressure = pnorm * (double)LIUQIN_STYLUS_MAX_FORCE;
+    const double nz = (cur->range && !cur->touch) ? 4.0 : 0.0;
+    const uint32_t btn_mask = cur->touch ? 1u : 0u;
+    const uint32_t opts = DIGITIZER_TRANSDUCER_DISPLAY_INTEGRATED_OPT |
+        (cur->range ? DIGITIZER_TRANSDUCER_RANGE_OPT : 0u) |
+        (cur->touch ? DIGITIZER_TRANSDUCER_TOUCH_OPT : 0u);
+    const uint64_t ts = cur->time ? cur->time : mach_absolute_time();
+
+    double altitude = 0.0, azimuth = 0.0;
+    IOHIDEventRef event = NULL;
+    if (pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation &&
+        (cur->flags & LIUQIN_PEN_FLAG_TILT_VALID) &&
+        pen_polar(cur->tilt_x, cur->tilt_y, &altitude, &azimuth)) {
+        event = pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation(
+            NULL, ts, LIUQIN_STYLUS_PATH_INDEX, 1u, mask, btn_mask,
+            nx, ny, nz, pressure, 0.0, 0.0, altitude, azimuth,
+            cur->range ? 1u : 0u, 0u, opts);
+    } else {
+        event = pIOHIDEventCreateDigitizerEvent(
+            NULL, ts, DIGITIZER_STYLUS, LIUQIN_STYLUS_PATH_INDEX, 1u, mask, btn_mask,
+            nx, ny, nz, pressure, 0.0,
+            cur->range ? 1u : 0u, cur->touch ? 1u : 0u, opts);
+    }
+    if (!event) {
+        return false;
+    }
+    IOHIDEventRef collection = pIOHIDEventCreateDigitizerEvent(
+        NULL, ts, DIGITIZER_HAND, 0u, 0u, mask, btn_mask,
+        nx, ny, nz, 0.0, 0.0,
+        cur->range ? 1u : 0u, cur->touch ? 1u : 0u, 0u);
+    if (!collection) {
+        CFRelease(event);
+        return false;
+    }
+    if (pIOHIDEventSetFloatValue) {
+        const double radius = cur->touch ? 1.0 : 0.0;
+        pIOHIDEventSetFloatValue(event, FIELD_DIGITIZER_Z, nz);
+        pIOHIDEventSetFloatValue(event, FIELD_DIGITIZER_PRESSURE, pressure);
+        pIOHIDEventSetFloatValue(event, FIELD_DIGITIZER_MAJOR_RADIUS, radius);
+        pIOHIDEventSetFloatValue(event, FIELD_DIGITIZER_MINOR_RADIUS, radius);
+        pIOHIDEventSetFloatValue(collection, FIELD_DIGITIZER_Z, nz);
+    }
+    pIOHIDEventSetIntegerValue(event, FIELD_DIGITIZER_TOUCH, cur->touch ? 1 : 0);
+    pIOHIDEventSetIntegerValue(event, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
+    pIOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
+    pIOHIDEventSetIntegerValue(collection, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
+    pIOHIDEventSetIntegerValue(collection, FIELD_IS_BUILT_IN, 1);
+    pIOHIDEventAppendEvent(collection, event, 0);
+    Boolean sent = pIOHIDVirtualServiceClientDispatchEvent(stylus, collection);
+    CFRelease(event);
+    CFRelease(collection);
+    return sent;
+}
+
+static bool
+send_pen_double_tap(IOHIDServiceClientRef stylus, uint64_t ts)
+{
+    if (!stylus || !pIOHIDEventCreateGenericGestureEvent) {
+        return false;
+    }
+    IOHIDEventRef ev = pIOHIDEventCreateGenericGestureEvent(
+        NULL, ts ? ts : mach_absolute_time(), GENERIC_GESTURE_TYPE_TAP, 0u);
+    if (!ev) {
+        return false;
+    }
+    pIOHIDEventSetIntegerValue(ev, FIELD_GENERIC_GESTURE_TAP_COUNT, 2);
+    if (pIOHIDEventSetPhase) {
+        pIOHIDEventSetPhase(ev, HID_EVENT_PHASE_ENDED);
+    }
+    pIOHIDEventSetIntegerValue(ev, FIELD_IS_BUILT_IN, 1);
+    Boolean sent = pIOHIDVirtualServiceClientDispatchEvent(stylus, ev);
+    CFRelease(ev);
+    return sent;
+}
+
+static bool
+send_pen_squeeze(IOHIDServiceClientRef stylus, uint64_t ts, uint16_t phase)
+{
+    if (!stylus || !pIOHIDEventCreateGenericGestureEvent) {
+        return false;
+    }
+    IOHIDEventRef ev = pIOHIDEventCreateGenericGestureEvent(
+        NULL, ts ? ts : mach_absolute_time(), GENERIC_GESTURE_TYPE_SQUEEZE, 0u);
+    if (!ev) {
+        return false;
+    }
+    if (pIOHIDEventSetPhase) {
+        pIOHIDEventSetPhase(ev, phase);
+    }
+    pIOHIDEventSetIntegerValue(ev, FIELD_IS_BUILT_IN, 1);
+    Boolean sent = pIOHIDVirtualServiceClientDispatchEvent(stylus, ev);
+    CFRelease(ev);
+    return sent;
+}
+
+static bool
+read_pen_seq(const int *mib, size_t mib_len, bool has_mib, uint32_t *wseq_out)
+{
+    size_t len = sizeof(*wseq_out);
+    if (has_mib) {
+        return sysctl((int *)mib, (u_int)mib_len, wseq_out, &len, NULL, 0) == 0 && len == sizeof(*wseq_out);
+    }
+    return sysctlbyname(LIUQIN_SLPI_PEN_SYSCTL, wseq_out, &len, NULL, 0) == 0 && len == sizeof(*wseq_out);
+}
+
+static bool
+read_pen_batch(const int *mib, size_t mib_len, bool has_mib, struct liuqin_pen_batch *batch_out)
+{
+    size_t len = sizeof(*batch_out);
+    if (has_mib) {
+        return sysctl((int *)mib, (u_int)mib_len, batch_out, &len, NULL, 0) == 0 && len == sizeof(*batch_out);
+    }
+    return sysctlbyname(LIUQIN_SLPI_PEN_SYSCTL, batch_out, &len, NULL, 0) == 0 && len == sizeof(*batch_out);
+}
+
+static void *
+pen_thread(void *ctx)
+{
+    IOHIDEventSystemClientRef client = (IOHIDEventSystemClientRef)ctx;
+    pthread_setname_np("LiuqinStylusHID");
+    g_pen_diag.stage = 1u;
+    g_pen_diag.polar_api = (pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation != NULL) ? 1u : 0u;
+    push_pen_diag();
+
+    if (!client || !pIOHIDEventCreateDigitizerEvent) {
+        os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [pen] missing digitizer API client=%p fn=%p",
+            client, pIOHIDEventCreateDigitizerEvent);
+        if (client) CFRelease(client);
+        return NULL;
+    }
+
+    IOHIDServiceClientRef stylus = make_stylus_service(client);
+    if (!stylus) {
+        os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [pen] failed to open virtual Stylus service");
+        CFRelease(client);
+        return NULL;
+    }
+    g_pen_diag.stage = 2u;
+    push_pen_diag();
+    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [pen] opened Liuqin Stylus (0x0d/0x20) polar=%u float=%u gg=%u",
+        g_pen_diag.polar_api, pIOHIDEventSetFloatValue != NULL ? 1u : 0u,
+        pIOHIDEventCreateGenericGestureEvent != NULL ? 1u : 0u);
+
+    int pen_mib[4] = {0, 0, 0, 0};
+    size_t pen_mib_len = 4;
+    bool has_pen_mib = (sysctlnametomib(LIUQIN_SLPI_PEN_SYSCTL, pen_mib, &pen_mib_len) == 0);
+
+    mach_timebase_info_data_t tb = {0, 0};
+    mach_timebase_info(&tb);
+    const double tick_to_ms = (tb.denom ? ((double)tb.numer / (double)tb.denom) : 1.0) * 1e-6;
+
+    bool primed = false;
+    bool have_prev = false;
+    bool in_range = false;
+    bool in_touch = false;
+    uint32_t last_seq = 0;
+    uint32_t log_budget = 20;
+    uint32_t tap_log_budget = 20;
+    double last_move_ms = 0.0;
+    double last_tap_ms = -1000.0;
+    double last_squeeze_ms = -1000.0;
+    bool squeeze_active = false;
+    struct liuqin_pen_sample prev;
+    memset(&prev, 0, sizeof(prev));
+
+    for (;;) {
+        uint32_t wseq = 0;
+        if (!read_pen_seq(pen_mib, pen_mib_len, has_pen_mib, &wseq)) {
+            if (!has_pen_mib) {
+                pen_mib_len = 4;
+                has_pen_mib = (sysctlnametomib(LIUQIN_SLPI_PEN_SYSCTL, pen_mib, &pen_mib_len) == 0);
+            }
+            usleep(20000);
+            continue;
+        }
+        if (!primed) {
+            last_seq = wseq;
+            primed = true;
+            usleep(20000);
+            continue;
+        }
+        if (wseq == last_seq) {
+            usleep(in_touch ? 4000 : (in_range ? 8000 : 20000));
+            continue;
+        }
+
+        struct liuqin_pen_batch batch;
+        if (!read_pen_batch(pen_mib, pen_mib_len, has_pen_mib, &batch)) {
+            usleep(in_touch ? 4000 : (in_range ? 8000 : 20000));
+            continue;
+        }
+
+        const double now_ms = (double)mach_absolute_time() * tick_to_ms;
+        uint32_t cnt = batch.count;
+        if (cnt > LIUQIN_PEN_RING_CAP) cnt = LIUQIN_PEN_RING_CAP;
+
+        bool has_pending = false;
+        struct liuqin_pen_sample pending;
+        memset(&pending, 0, sizeof(pending));
+
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const struct liuqin_pen_sample *cur = &batch.entries[i];
+            if (cur->seq <= last_seq) {
+                continue;
+            }
+            last_seq = cur->seq;
+            const bool transition = !have_prev ||
+                cur->range != prev.range ||
+                cur->touch != prev.touch ||
+                cur->buttons != prev.buttons;
+            if (transition) {
+                if (send_pen_event(stylus, cur, have_prev ? &prev : NULL)) {
+                    g_pen_diag.dispatched++;
+                    if (g_pen_diag.stage < 3u) {
+                        g_pen_diag.stage = 3u;
+                        push_pen_diag();
+                    }
+                } else {
+                    g_pen_diag.refused++;
+                }
+                if (log_budget > 0) {
+                    --log_budget;
+                    os_log_error(OS_LOG_DEFAULT,
+                        "LiuqinSensorsHID: [pen] rng=%u tch=%u xy=%d,%d p=%u tilt=%d,%d btn=%u disp=%u ref=%u",
+                        cur->range, cur->touch, cur->x, cur->y, cur->pressure,
+                        cur->tilt_x, cur->tilt_y, cur->buttons, g_pen_diag.dispatched, g_pen_diag.refused);
+                }
+                const uint8_t prev_btn = have_prev ? prev.buttons : 0u;
+                const uint8_t pressed = (uint8_t)(cur->buttons & (uint8_t)~prev_btn);
+                const uint8_t released = (uint8_t)(prev_btn & (uint8_t)~cur->buttons);
+                if ((pressed & 0x01u) && (now_ms - last_tap_ms >= 250.0)) {
+                    bool tap_sent = send_pen_double_tap(stylus, cur->time);
+                    last_tap_ms = now_ms;
+                    if (tap_sent) {
+                        g_pen_diag.dispatched++;
+                    } else {
+                        g_pen_diag.refused++;
+                    }
+                    if (tap_log_budget > 0) {
+                        --tap_log_budget;
+                        os_log_error(OS_LOG_DEFAULT,
+                            "LiuqinSensorsHID: [pen] btn1(0x01) -> double-tap(250) sent=%d",
+                            (int)tap_sent);
+                    }
+                }
+                if ((pressed & 0x02u) && !squeeze_active && (now_ms - last_squeeze_ms >= 200.0)) {
+                    bool sq_sent = send_pen_squeeze(stylus, cur->time, HID_EVENT_PHASE_BEGAN);
+                    squeeze_active = true;
+                    last_squeeze_ms = now_ms;
+                    if (sq_sent) {
+                        g_pen_diag.dispatched++;
+                    } else {
+                        g_pen_diag.refused++;
+                    }
+                    if (tap_log_budget > 0) {
+                        --tap_log_budget;
+                        os_log_error(OS_LOG_DEFAULT,
+                            "LiuqinSensorsHID: [pen] btn2(0x02) -> squeeze(251) began sent=%d",
+                            (int)sq_sent);
+                    }
+                }
+                if ((released & 0x02u) && squeeze_active) {
+                    bool sq_sent = send_pen_squeeze(stylus, cur->time, HID_EVENT_PHASE_ENDED);
+                    squeeze_active = false;
+                    if (sq_sent) {
+                        g_pen_diag.dispatched++;
+                    } else {
+                        g_pen_diag.refused++;
+                    }
+                    if (tap_log_budget > 0) {
+                        --tap_log_budget;
+                        os_log_error(OS_LOG_DEFAULT,
+                            "LiuqinSensorsHID: [pen] btn2(0x02) -> squeeze(251) ended sent=%d",
+                            (int)sq_sent);
+                    }
+                }
+                prev = *cur;
+                have_prev = true;
+                in_range = (cur->range != 0);
+                in_touch = (cur->touch != 0);
+                last_move_ms = now_ms;
+                has_pending = false;
+            } else {
+                pending = *cur;
+                has_pending = true;
+            }
+        }
+
+        if (has_pending) {
+            bool emit = false;
+            if (pending.touch) {
+                emit = (now_ms - last_move_ms >= 8.0);
+            } else {
+                const int dx = abs(pending.x - prev.x);
+                const int dy = abs(pending.y - prev.y);
+                const int dtx = abs((int)pending.tilt_x - (int)prev.tilt_x);
+                const int dty = abs((int)pending.tilt_y - (int)prev.tilt_y);
+                const bool moved = (dx >= 6 || dy >= 6 || dtx >= 2 || dty >= 2);
+                emit = moved && (now_ms - last_move_ms >= 16.0);
+            }
+            if (emit) {
+                if (send_pen_event(stylus, &pending, have_prev ? &prev : NULL)) {
+                    g_pen_diag.dispatched++;
+                } else {
+                    g_pen_diag.refused++;
+                }
+                prev = pending;
+                have_prev = true;
+                in_range = (pending.range != 0);
+                in_touch = (pending.touch != 0);
+                last_move_ms = now_ms;
+            }
+        }
+
+        usleep(in_touch ? 4000 : (in_range ? 8000 : 20000));
+    }
+    return NULL;
 }
 
 static void *
@@ -1271,18 +1933,37 @@ sensors_thread(void *unused)
     push_diag();
     os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: opened services mask=0x%x", g_diag.opened_mask);
 
+    if (client && pIOHIDEventCreateDigitizerEvent) {
+        CFRetain(client);
+        pthread_t pen_th;
+        if (pthread_create(&pen_th, NULL, pen_thread, (void *)client) == 0) {
+            pthread_detach(pen_th);
+        } else {
+            CFRelease(client);
+        }
+    }
+
     uint32_t last_accel_seq = 0;
     uint32_t last_als_seq = 0;
     int last_held = -1;
-    unsigned ticks = 0;
     bool running_marked = false;
+
+    int slpi_mib[4] = {0, 0, 0, 0};
+    size_t slpi_mib_len = 4;
+    bool has_slpi_mib = (sysctlnametomib(LIUQIN_SLPI_SAMPLE_SYSCTL, slpi_mib, &slpi_mib_len) == 0);
 
     for (;;) {
         struct liuqin_slpi_sample s;
         size_t len = sizeof(s);
-        if (sysctlbyname(LIUQIN_SLPI_SAMPLE_SYSCTL, &s, &len, NULL, 0) != 0 || len != sizeof(s)) {
+        int sr = has_slpi_mib
+            ? sysctl(slpi_mib, (u_int)slpi_mib_len, &s, &len, NULL, 0)
+            : sysctlbyname(LIUQIN_SLPI_SAMPLE_SYSCTL, &s, &len, NULL, 0);
+        if (sr != 0 || len != sizeof(s)) {
+            if (!has_slpi_mib) {
+                slpi_mib_len = 4;
+                has_slpi_mib = (sysctlnametomib(LIUQIN_SLPI_SAMPLE_SYSCTL, slpi_mib, &slpi_mib_len) == 0);
+            }
             g_diag.last_err = errno ? errno : EIO;
-            if ((ticks++ % 80u) == 0u) push_diag();
             usleep(100000);
             continue;
         }
@@ -1359,10 +2040,7 @@ sensors_thread(void *unused)
             }
         }
 
-        if ((++ticks % 80u) == 0u) {
-            push_diag();
-        }
-        usleep(25000); /* 40 Hz poll for 10 Hz SLPI stream */
+        usleep(50000); /* 20 Hz poll for 10 Hz SLPI stream */
     }
     return NULL;
 }
@@ -1379,6 +2057,7 @@ liuqin_sensors_hid_ctor(void)
     push_diag();
     install_coremotion_hooks();
     install_metal_rotation_hook();
+    install_stylus_attr_hooks();
     pthread_t th;
     if (pthread_create(&th, NULL, sensors_thread, NULL) == 0) {
         pthread_detach(th);

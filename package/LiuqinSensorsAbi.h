@@ -32,4 +32,36 @@ struct liuqin_slpi_hid_diag {
     int32_t  last_err;    /* last errno or failure code */
 };
 
+#define LIUQIN_SLPI_PEN_SYSCTL      "kern.liuqin_slpi_pen"
+#define LIUQIN_SLPI_PEN_DIAG_SYSCTL "kern.liuqin_slpi_pen_diag"
+#define LIUQIN_PEN_RING_CAP         32
+#define LIUQIN_PEN_FLAG_TILT_VALID  (1u << 0)
+
+struct liuqin_pen_sample {
+    uint64_t time;      /* mach_absolute_time() */
+    uint32_t seq;       /* monotonic counter (starts at 1) */
+    int32_t  x;         /* 0..17999 (portrait panel coordinates) */
+    int32_t  y;         /* 0..28799 (portrait panel coordinates) */
+    uint16_t pressure;  /* 0..4095 */
+    int8_t   tilt_x;    /* -90..90 deg */
+    int8_t   tilt_y;    /* -90..90 deg */
+    uint8_t  range;     /* 0 or 1 */
+    uint8_t  touch;     /* 0 or 1 */
+    uint8_t  buttons;   /* bit0=btn1, bit1=btn2 */
+    uint8_t  flags;     /* LIUQIN_PEN_FLAG_TILT_VALID */
+};
+
+struct liuqin_pen_batch {
+    uint32_t write_seq;
+    uint32_t count;
+    struct liuqin_pen_sample entries[LIUQIN_PEN_RING_CAP];
+};
+
+struct liuqin_pen_hid_diag {
+    uint32_t stage;      /* 1=thread, 2=opened, 3=streaming */
+    uint32_t dispatched; /* total stylus HID events dispatched */
+    uint32_t refused;    /* dispatch failures */
+    uint32_t polar_api;  /* 1 if PolarOrientation API resolved */
+};
+
 #endif /* LIUQIN_SENSORS_ABI_H */
