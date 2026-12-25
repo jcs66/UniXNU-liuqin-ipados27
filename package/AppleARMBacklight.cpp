@@ -678,12 +678,14 @@ extern "C" void sheng_backlight_lid(bool closed) {
 // Called by GopFramebuffer (NativeLegacyDisplay.cpp) on every display power-off/blank and wake/unblank.
 // Drives KTZ8866 off on every screen lock (including 2nd+ locks when CoreBrightness does not resend brightness-nits=0)
 // and restores lastLitLevel on every wake.
+extern "C" void liuqin_display_standby_notify(bool off);
 extern "C" void sheng_display_standby_notify(bool off) {
     const uint32_t next = off ? 1u : 0u;
     __atomic_store_n(&native_legacy_panel_off, next, __ATOMIC_RELEASE);
     if (__atomic_exchange_n(&gDisplayBlanked, next, __ATOMIC_ACQ_REL) == next) return;
     IOLog("liuqin backlight: display %s, panel %s\n", off ? "blanked" : "active", off ? "dark" : "restored");
     if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
+    liuqin_display_standby_notify(off);
 }
 
 extern "C" int sheng_display_is_blanked(void) {

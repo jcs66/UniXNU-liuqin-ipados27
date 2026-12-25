@@ -679,7 +679,7 @@ board_dir = OUT / 'board'
 board_dir.mkdir(exist_ok=True)
 KITS = ROOT / 'kits/sheng'
 board_objects = []
-for stem in ('CpuFreqProbe', 'ThermalProbe', 'BacklightProbe', 'DisplayTimingProbe', 'BoardClock', 'AdspProbe', 'SlpiProbe', 'BatteryProbe', 'AudioProbe'):
+for stem in ('CpuFreqProbe', 'ThermalProbe', 'BacklightProbe', 'DisplayTimingProbe', 'ShengDisplayStandby', 'BoardClock', 'AdspProbe', 'SlpiProbe', 'BatteryProbe', 'AudioProbe'):
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'))
     board_objects.append(board_dir / (stem + '.o'))
 BLUETOOTH = Path(os.environ.get('QCA_BLUETOOTH_DIR') or
@@ -965,6 +965,8 @@ sources = [
     KITS / 'CpuFreqProbe.cpp',
     KITS / 'BacklightProbe.cpp',
     KITS / 'DisplayTimingProbe.cpp',
+    KITS / 'ShengDisplayStandby.cpp',
+    KITS / 'ShengDisplayStandby.h',
     KITS / 'BoardClock.cpp',
     KITS / 'BoardClock.h',
     KITS / 'AdspProbe.cpp',

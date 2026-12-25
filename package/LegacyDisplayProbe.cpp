@@ -32,6 +32,7 @@ static IOService *activeLegacyDisplay;
 static IOMemoryMap *diagnosticAnchorMapping;
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) __attribute__((weak_import));
 extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));
+extern "C" void sheng_display_standby_probe(void);
 static IORegistryEntry *unitScaleChosen;
 static bool unitScaleAdded,unitRotationAdded;
 static void finishUnitScalePolicy(bool keep) {
@@ -772,6 +773,7 @@ void native_legacy_display_late_probe(void) {
                         }
                         finishUnitScalePolicy(true);
                         OSSafeReleaseNULL(displayTreeParent);
+                        sheng_display_standby_probe();
                         native_legacy_display_checkpoint();return;
                     }
                 }
