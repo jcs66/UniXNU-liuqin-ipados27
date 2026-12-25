@@ -26,23 +26,12 @@ extern "C" void native_hid_input_observed(unsigned,int);
 extern "C" void native_hid_live_checkpoint(IOService *);
 extern "C" bool native_hid_input_requested(void);
 extern "C" void native_touch_set_sink(void (*)(void *), void *) __attribute__((weak_import));
-extern "C" void native_pen_set_sink(void (*)(void *), void *) __attribute__((weak_import));
 // Optional hardware buttons fed by the board button driver: a mask of report 2 bits, sent on every change.
 extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) __attribute__((weak_import));
 // Optional touch digitizer fed by the board touch probe (kits/sheng/TouchProbe.cpp): finger set published with a seqlock.
 extern "C" {
 extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
 extern volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
-extern volatile uint32_t native_pen_seq __attribute__((weak_import));
-extern volatile uint32_t native_pen_range __attribute__((weak_import));
-extern volatile uint32_t native_pen_touch __attribute__((weak_import));
-extern volatile uint32_t native_pen_pressure __attribute__((weak_import));
-extern volatile uint32_t native_pen_buttons __attribute__((weak_import));
-extern volatile uint32_t native_pen_hid_reports __attribute__((weak_import));
-extern volatile int native_pen_x __attribute__((weak_import));
-extern volatile int native_pen_y __attribute__((weak_import));
-extern volatile int native_pen_tilt_x __attribute__((weak_import));
-extern volatile int native_pen_tilt_y __attribute__((weak_import));
 }
 // Keyboard Application collection ensures the original generic keyboard
 // personality can match. Report 2 carries the Consumer buttons, bit 0 Menu (Home),
@@ -72,18 +61,6 @@ static const unsigned char touchDescriptor[]={
     FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC
     FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC FINGER_DESC
     0x09,0x54,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02,0xc0
-};
-// Report 4: Digitizer Pen / Stylus (11 bytes payload: flags, contact ID 11, X, Y, Tip Pressure 0..4095, X Tilt, Y Tilt).
-static const unsigned char penDescriptor[]={
-    0x05,0x0d, 0x09,0x02, 0xa1,0x01, 0x85,0x04,
-    0x09,0x20, 0xa1,0x02,
-    0x09,0x42, 0x09,0x32, 0x09,0x44, 0x15,0x00, 0x25,0x01, 0x75,0x01, 0x95,0x03, 0x81,0x02,
-    0x75,0x05, 0x95,0x01, 0x81,0x03,
-    0x09,0x51, 0x15,0x00, 0x26,0xff,0x00, 0x75,0x08, 0x95,0x01, 0x81,0x02,
-    0x05,0x01, 0x09,0x30, 0x09,0x31, 0x15,0x00, 0x26,0xff,0x7f, 0x75,0x10, 0x95,0x02, 0x81,0x02,
-    0x05,0x0d, 0x09,0x30, 0x15,0x00, 0x26,0xff,0x0f, 0x75,0x10, 0x95,0x01, 0x81,0x02,
-    0x09,0x3d, 0x09,0x3e, 0x15,0xa6, 0x25,0x5a, 0x75,0x08, 0x95,0x02, 0x81,0x02,
-    0xc0, 0xc0
 };
 #define TOUCH_FINGERS 10
 // Edge contacts (int-163). A contact that starts within ~3 mm of a panel edge carries kIOHIDDigitizerEventFromEdgeTip (0x800) in its
@@ -143,7 +120,6 @@ static bool mark(void *child) {
     if(call<uint32_t,IOOptionBits>(child,kGetType,kDivGetType,0)!=kDigitizer)return false;   // the scan-time vendor child
     const uint32_t index=(uint32_t)call<int32_t,uint32_t,IOOptionBits>(child,kGetInteger,kDivGetInteger,kIndex,0);
     if(index>=kContacts) {native_touch_edge_stats[3]=native_touch_edge_stats[3]+1;return false;}
-    if(index==11)return false;
     const uint32_t mask=(uint32_t)call<int32_t,uint32_t,IOOptionBits>(child,kGetInteger,kDivGetInteger,kMask,0);
     const bool touch=call<int32_t,uint32_t,IOOptionBits>(child,kGetInteger,kDivGetInteger,kTouch,0)!=0;
     if((mask&kMaskTouch) && touch) {   // the contact begins: its position now decides
@@ -286,7 +262,6 @@ class NativeHidInput : public IOHIDDevice {
 #endif
     }
     uint32_t lastSeq=0;
-    uint32_t lastPenSeq=0;
     // Fingers sent as down in the previous report; a vanished identifier gets one explicit tip-up report.
     int prevIds[TOUCH_FINGERS]={-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
     int prevX[TOUCH_FINGERS]={},prevY[TOUCH_FINGERS]={};
@@ -357,52 +332,6 @@ class NativeHidInput : public IOHIDDevice {
         native_hid_input_observed(6,result);
         native_touch_hid_reports=native_touch_hid_reports+1;
     }
-    static void penNotify(void *context) {
-        NativeHidInput *self=static_cast<NativeHidInput *>(context);
-        if(self && self->inputLoop)self->inputLoop->runAction(&NativeHidInput::penAction,self);
-    }
-    static IOReturn penAction(OSObject *owner,void *,void *,void *,void *) {
-        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
-        self->penSend();
-        return kIOReturnSuccess;
-    }
-    void penSend() {
-        NativeHidInput *self=this;
-        if(!reinterpret_cast<uintptr_t>(&native_pen_seq) || !reinterpret_cast<uintptr_t>(&native_pen_range) || !reinterpret_cast<uintptr_t>(&native_pen_touch))return;
-        if(!self->hasEventDriverCached())return;
-        uint32_t before=native_pen_seq;
-        if((before&1) || before==self->lastPenSeq)return;
-        __asm__ volatile("dmb ish":::"memory");
-        const uint32_t range=native_pen_range;
-        const uint32_t touch=native_pen_touch;
-        const uint32_t pressure=native_pen_pressure;
-        const uint32_t penButtons=native_pen_buttons;
-        const int rawX=native_pen_x, rawY=native_pen_y, rawTiltX=native_pen_tilt_x, rawTiltY=native_pen_tilt_y;
-        __asm__ volatile("dmb ish":::"memory");
-        if(native_pen_seq!=before)return;
-        self->lastPenSeq=before;
-        const unsigned tx=transformCoordinate(rawX,18000),ty=transformCoordinate(rawY,28800);
-        const unsigned p=pressure>4095u?4095u:pressure;
-        const int tiltX=(rawTiltX<-90||rawTiltX>90)?0:rawTiltX;
-        const int tiltY=(rawTiltY<-90||rawTiltY>90)?0:rawTiltY;
-        unsigned char report[11];
-        report[0]=4;
-        report[1]=static_cast<unsigned char>((touch?1u:0u)|(range?2u:0u)|((penButtons&1u)?4u:0u));
-        report[2]=11;
-        report[3]=static_cast<unsigned char>(tx);
-        report[4]=static_cast<unsigned char>(tx>>8);
-        report[5]=static_cast<unsigned char>(ty);
-        report[6]=static_cast<unsigned char>(ty>>8);
-        report[7]=static_cast<unsigned char>(p);
-        report[8]=static_cast<unsigned char>(p>>8);
-        report[9]=static_cast<unsigned char>(static_cast<int8_t>(tiltX));
-        report[10]=static_cast<unsigned char>(static_cast<int8_t>(tiltY));
-        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
-        IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
-        OSSafeReleaseNULL(buffer);
-        if(reinterpret_cast<uintptr_t>(&native_pen_hid_reports))native_pen_hid_reports=native_pen_hid_reports+1;
-        (void)result;
-    }
     // The button driver's thread calls buttonsNotify on every change of the pressed set.
     static void buttonsNotify(void *context,uint32_t mask) {
         NativeHidInput *self=static_cast<NativeHidInput *>(context);
@@ -469,14 +398,14 @@ public:
     OSString *newProductString() const override {return OSString::withCString(touchOnly?"Offline touch digitizer":"Offline HID input probe");}
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if(!out)return kIOReturnBadArgument;
-        unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)+sizeof(penDescriptor)];
+        unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)];
         size_t size;
-        if(touchOnly){size=sizeof(touchDescriptor)+sizeof(penDescriptor);memcpy(combined,touchDescriptor,sizeof(touchDescriptor));memcpy(combined+sizeof(touchDescriptor),penDescriptor,sizeof(penDescriptor));}
+        if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
         else{
             size=sizeof(descriptor);memcpy(combined,descriptor,size);
             // Default: one device, keyboard collection first, digitizer second (the arrangement whose event driver
             // and user client attach on hardware); the separate digitizer device is the opt-in touch-split.
-            if(touchEnabled){memcpy(combined+size,touchDescriptor,sizeof(touchDescriptor));size+=sizeof(touchDescriptor);memcpy(combined+size,penDescriptor,sizeof(penDescriptor));size+=sizeof(penDescriptor);}
+            if(touchEnabled){memcpy(combined+size,touchDescriptor,sizeof(touchDescriptor));size+=sizeof(touchDescriptor);}
         }
         *out=IOBufferMemoryDescriptor::withBytes(combined,size,kIODirectionNone);
         return *out?kIOReturnSuccess:kIOReturnNoMemory;
@@ -534,7 +463,6 @@ public:
         }
         if(touchOnly||touchEnabled) {
             if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);
-            if(&native_pen_set_sink)native_pen_set_sink(&NativeHidInput::penNotify,this);
         }
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
         setProperty("OfflineInputProbe",true);
@@ -543,7 +471,6 @@ public:
     }
     void stop(IOService *provider) override {
         if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
-        if((touchOnly||touchEnabled) && &native_pen_set_sink)native_pen_set_sink(nullptr,nullptr);
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
         IOHIDDevice::stop(provider);

@@ -1046,7 +1046,8 @@ static void touchThread(void *, wait_result_t) {
             if (high) ++s->irqSeen;
             native_touch_loop_step = 4;
             const uint64_t readAt = touchTicks();
-            if (nvt_read(&s->chip, s->chip.map->event_buf, pkt, sizeof pkt)) {
+            const size_t pktLen = penWanted ? 108u : 65u;
+            if (nvt_read(&s->chip, s->chip.map->event_buf, pkt, pktLen)) {
                 fail(11, NVT_ERR_BUS);
                 IOSleep(10);
                 continue;
