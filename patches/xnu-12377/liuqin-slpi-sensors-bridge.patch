@@ -147,12 +147,12 @@ diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
 +}
 +
 +SYSCTL_PROC(_kern, OID_AUTO, liuqin_slpi_sample,
-+    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY,
++    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_NOLOCK,
 +    0, 0, sysctl_liuqin_slpi_sample, "S,liuqin_slpi_sample",
 +    "Liuqin SLPI live accelerometer and ALS sample");
 +
 +SYSCTL_PROC(_kern, OID_AUTO, liuqin_slpi_hid_diag,
-+    CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_NOLOCK,
 +    0, 0, sysctl_liuqin_slpi_hid_diag, "S,liuqin_slpi_hid_diag",
 +    "Liuqin SLPI userspace HID bridge diagnostics");
 +
@@ -261,11 +261,11 @@ diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
 +}
 +
 +SYSCTL_PROC(_kern, OID_AUTO, liuqin_slpi_pen,
-+    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY,
++    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_NOLOCK,
 +    0, 0, sysctl_liuqin_slpi_pen, "S,liuqin_slpi_pen",
 +    "Liuqin NT36532 stylus live sample ring");
 +
 +SYSCTL_PROC(_kern, OID_AUTO, liuqin_slpi_pen_diag,
-+    CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_NOLOCK,
 +    0, 0, sysctl_liuqin_slpi_pen_diag, "S,liuqin_slpi_pen_diag",
 +    "Liuqin stylus userspace HID bridge diagnostics");
