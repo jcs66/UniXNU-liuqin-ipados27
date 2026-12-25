@@ -58,6 +58,9 @@ volatile uint32_t native_pen_hid_reports;
 // [8]=raw_hdr(fmt<<24|btn<<16|bat<<8|dist_lo) [9]=raw_xy(x<<16|y)
 // [10]=raw_pd(pressure<<16|dist) [11]=raw_tilt((u8)tx<<8|(u8)ty)
 volatile uint32_t native_pen_diag[12];
+extern void liuqin_pen_ring_push(uint64_t time, int32_t x, int32_t y, uint16_t pressure,
+                                 int8_t tilt_x, int8_t tilt_y, uint8_t range,
+                                 uint8_t touch, uint8_t buttons, uint8_t flags) __attribute__((weak_import));
 // Finished strokes as published (int-150, for edge gestures that did nothing in int-148/149): a ring of {start ms, duration ms, first x, first y,
 // last x, last y, frames} in published units (0.1 px, y already mirrored), and the extent every published contact reached {min x, max x,
 // min y, max y}. Read by kits/sheng BootLog.c.
@@ -547,6 +550,14 @@ void publishPen(uint32_t range, uint32_t touch, int x, int y, uint32_t pressure,
     native_pen_buttons = buttons;
     __asm__ volatile("dmb ish" ::: "memory");
     native_pen_seq = native_pen_seq + 1;
+    if (reinterpret_cast<uintptr_t>(&liuqin_pen_ring_push)) {
+        liuqin_pen_ring_push(mach_absolute_time(), x, y,
+                             static_cast<uint16_t>(pressure > 4095u ? 4095u : pressure),
+                             static_cast<int8_t>(tiltX), static_cast<int8_t>(tiltY),
+                             static_cast<uint8_t>(range ? 1u : 0u),
+                             static_cast<uint8_t>(touch ? 1u : 0u),
+                             static_cast<uint8_t>(buttons & 0x03u), 1u);
+    }
     if (void (*sink)(void *) = __atomic_load_n(&gPenSink, __ATOMIC_ACQUIRE)) sink(gPenSinkContext);
 }
 

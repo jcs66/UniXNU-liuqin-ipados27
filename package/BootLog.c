@@ -77,6 +77,7 @@ extern volatile uint32_t native_touch_frames __attribute__((weak_import));
 extern volatile uint32_t native_touch_diag[8] __attribute__((weak_import));
 extern volatile uint32_t native_pen_diag[12] __attribute__((weak_import));
 extern volatile uint32_t native_pen_hid_reports __attribute__((weak_import));
+extern volatile uint32_t liuqin_pen_hid_diag_shm[4] __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 extern char native_sleep_obs_row[256] __attribute__((weak_import));
 extern char native_sleep_obs_pins[256] __attribute__((weak_import));
@@ -578,11 +579,15 @@ static size_t compose_slot(char *out, size_t cap, uint32_t slot, unsigned now, c
         at = put_line(out, at, cap, row);
     }
     if ((uintptr_t)&native_pen_diag && native_pen_diag[0]) {
+        const uint32_t p_st = (uintptr_t)&liuqin_pen_hid_diag_shm ? liuqin_pen_hid_diag_shm[0] : 0u;
+        const uint32_t p_disp = (uintptr_t)&liuqin_pen_hid_diag_shm ? liuqin_pen_hid_diag_shm[1] : 0u;
+        const uint32_t p_ref = (uintptr_t)&liuqin_pen_hid_diag_shm ? liuqin_pen_hid_diag_shm[2] : 0u;
         snprintf(row, sizeof row,
-                 "[pen] en=%u ack=0x%x hov=%u tip=%u out=%u id=%u err=%u peak=%u hid=%u raw=%08x/%08x/%08x/%04x",
+                 "[pen] en=%u ack=0x%x hov=%u tip=%u out=%u id=%u err=%u peak=%u hid=%u/%u/%u raw=%08x/%08x/%08x/%04x",
                  native_pen_diag[0], native_pen_diag[1], native_pen_diag[2], native_pen_diag[3],
                  native_pen_diag[4], native_pen_diag[5], native_pen_diag[6], native_pen_diag[7],
-                 (uintptr_t)&native_pen_hid_reports ? native_pen_hid_reports : 0u,
+                 p_disp ? p_disp : ((uintptr_t)&native_pen_hid_reports ? native_pen_hid_reports : 0u),
+                 p_st, p_ref,
                  native_pen_diag[8], native_pen_diag[9], native_pen_diag[10], native_pen_diag[11]);
         at = put_line(out, at, cap, row);
     }
