@@ -72,7 +72,7 @@ diff -ruN a/security/mac_base.c b/security/mac_base.c
 diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
 --- a/bsd/kern/kern_mib.c	2026-12-16 19:01:31
 +++ b/bsd/kern/kern_mib.c	2026-12-22 23:20:00
-@@ -1402,5 +1402,193 @@
+@@ -1402,5 +1402,196 @@
  		sysctl_register_oid_early(&sysctl__hw_chiprole);
  	}
  #endif /* not XNU_TARGET_OS_XR */
@@ -147,7 +147,7 @@ diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
 +}
 +
 +SYSCTL_PROC(_kern, OID_AUTO, liuqin_slpi_sample,
-+    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY,
 +    0, 0, sysctl_liuqin_slpi_sample, "S,liuqin_slpi_sample",
 +    "Liuqin SLPI live accelerometer and ALS sample");
 +
@@ -217,6 +217,9 @@ diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
 +	memset(&out, 0, sizeof(out));
 +	uint32_t wseq = liuqin_pen_ring_seq;
 +	__sync_synchronize();
++	if (req->oldlen == sizeof(uint32_t)) {
++		return SYSCTL_OUT(req, &wseq, sizeof(wseq));
++	}
 +	out.write_seq = wseq;
 +	if (wseq > 0u) {
 +		uint32_t start = (wseq > 32u) ? (wseq - 31u) : 1u;
@@ -258,7 +261,7 @@ diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
 +}
 +
 +SYSCTL_PROC(_kern, OID_AUTO, liuqin_slpi_pen,
-+    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY,
 +    0, 0, sysctl_liuqin_slpi_pen, "S,liuqin_slpi_pen",
 +    "Liuqin NT36532 stylus live sample ring");
 +

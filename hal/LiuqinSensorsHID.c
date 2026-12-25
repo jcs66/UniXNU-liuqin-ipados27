@@ -47,6 +47,7 @@ static Boolean (*pIOHIDVirtualServiceClientRemove)(IOHIDServiceClientRef);
 static Boolean (*pIOHIDVirtualServiceClientDispatchEvent)(IOHIDServiceClientRef, IOHIDEventRef);
 static void (*pIOHIDEventAppendEvent)(IOHIDEventRef, IOHIDEventRef, uint32_t);
 static void (*pIOHIDEventSetIntegerValue)(IOHIDEventRef, uint32_t, CFIndex);
+static void (*pIOHIDEventSetFloatValue)(IOHIDEventRef, uint32_t, double);
 static IOHIDEventRef (*pIOHIDEventCreateAccelerometerEvent)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
 static IOHIDEventRef (*pIOHIDEventCreateAmbientLightSensorEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t);
 static IOHIDEventRef (*pIOHIDEventCreateDeviceOrientationEventWithUsage)(CFAllocatorRef, uint64_t, uint32_t, uint32_t);
@@ -71,6 +72,8 @@ static IOHIDEventRef (*pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation
 #define HID_USAGE_AMBIENT_LIGHT      0x04
 #define FIELD_IS_BUILT_IN            0x4
 #define FIELD_DIGITIZER_TOUCH        0xb0009
+#define FIELD_DIGITIZER_MAJOR_RADIUS 0xb0014
+#define FIELD_DIGITIZER_MINOR_RADIUS 0xb0015
 #define FIELD_DIGITIZER_DISPLAY_INTEGRATED 0xb0019
 #define DIGITIZER_STYLUS             0
 #define DIGITIZER_HAND               3
@@ -1223,6 +1226,8 @@ resolve_symbols(void)
         (__typeof__(pIOHIDEventCreateVendorDefinedEvent))dlsym(RTLD_DEFAULT, "IOHIDEventCreateVendorDefinedEvent");
     pIOHIDEventCreateDigitizerEvent =
         (__typeof__(pIOHIDEventCreateDigitizerEvent))dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerEvent");
+    pIOHIDEventSetFloatValue =
+        (__typeof__(pIOHIDEventSetFloatValue))dlsym(RTLD_DEFAULT, "IOHIDEventSetFloatValue");
     pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation =
         (__typeof__(pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation))dlsym(
             RTLD_DEFAULT, "IOHIDEventCreateDigitizerStylusEventWithPolarOrientation");
@@ -1364,7 +1369,10 @@ send_pen_event(IOHIDServiceClientRef stylus, const struct liuqin_pen_sample *cur
     double ny = (double)cur->y / 28799.0;
     if (nx < 0.0) nx = 0.0; else if (nx > 1.0) nx = 1.0;
     if (ny < 0.0) ny = 0.0; else if (ny > 1.0) ny = 1.0;
-    const double pressure = (double)cur->pressure * 500.0 / 4095.0;
+    double pnorm = cur->touch ? ((double)cur->pressure / 2800.0) : 0.0;
+    if (pnorm > 1.0) pnorm = 1.0;
+    const double pressure = pnorm * 500.0;
+    const double nz = (cur->range && !cur->touch) ? 0.35 : 0.0;
     const uint32_t btn_mask = cur->touch ? 1u : 0u;
     const uint64_t ts = cur->time ? cur->time : mach_absolute_time();
 
@@ -1375,24 +1383,29 @@ send_pen_event(IOHIDServiceClientRef stylus, const struct liuqin_pen_sample *cur
         pen_polar(cur->tilt_x, cur->tilt_y, &altitude, &azimuth)) {
         event = pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation(
             NULL, ts, 11u, 1u, mask, btn_mask,
-            nx, ny, 0.0, pressure, 0.0, 0.0, altitude, azimuth,
+            nx, ny, nz, pressure, pressure, 0.0, altitude, azimuth,
             cur->range ? 1u : 0u, 0u, cur->touch ? DIGITIZER_TRANSDUCER_TOUCH_OPT : 0u);
     } else {
         event = pIOHIDEventCreateDigitizerEvent(
             NULL, ts, DIGITIZER_STYLUS, 11u, 1u, mask, btn_mask,
-            nx, ny, 0.0, pressure, 0.0,
+            nx, ny, nz, pressure, 0.0,
             cur->range ? 1u : 0u, cur->touch ? 1u : 0u, 0u);
     }
     if (!event) {
         return false;
     }
     IOHIDEventRef collection = pIOHIDEventCreateDigitizerEvent(
-        NULL, ts, DIGITIZER_HAND, 0u, 0u, mask & ~DIGITIZER_RANGE, btn_mask,
-        nx, ny, 0.0, 0.0, 0.0,
+        NULL, ts, DIGITIZER_HAND, 0u, 0u, mask, btn_mask,
+        nx, ny, nz, 0.0, 0.0,
         cur->range ? 1u : 0u, cur->touch ? 1u : 0u, 0u);
     if (!collection) {
         CFRelease(event);
         return false;
+    }
+    if (pIOHIDEventSetFloatValue) {
+        const double radius = cur->touch ? 1.0 : 0.0;
+        pIOHIDEventSetFloatValue(event, FIELD_DIGITIZER_MAJOR_RADIUS, radius);
+        pIOHIDEventSetFloatValue(event, FIELD_DIGITIZER_MINOR_RADIUS, radius);
     }
     pIOHIDEventSetIntegerValue(event, FIELD_DIGITIZER_TOUCH, cur->touch ? 1 : 0);
     pIOHIDEventSetIntegerValue(event, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
@@ -1404,6 +1417,26 @@ send_pen_event(IOHIDServiceClientRef stylus, const struct liuqin_pen_sample *cur
     CFRelease(event);
     CFRelease(collection);
     return sent;
+}
+
+static bool
+read_pen_seq(const int *mib, size_t mib_len, bool has_mib, uint32_t *wseq_out)
+{
+    size_t len = sizeof(*wseq_out);
+    if (has_mib) {
+        return sysctl((int *)mib, (u_int)mib_len, wseq_out, &len, NULL, 0) == 0 && len == sizeof(*wseq_out);
+    }
+    return sysctlbyname(LIUQIN_SLPI_PEN_SYSCTL, wseq_out, &len, NULL, 0) == 0 && len == sizeof(*wseq_out);
+}
+
+static bool
+read_pen_batch(const int *mib, size_t mib_len, bool has_mib, struct liuqin_pen_batch *batch_out)
+{
+    size_t len = sizeof(*batch_out);
+    if (has_mib) {
+        return sysctl((int *)mib, (u_int)mib_len, batch_out, &len, NULL, 0) == 0 && len == sizeof(*batch_out);
+    }
+    return sysctlbyname(LIUQIN_SLPI_PEN_SYSCTL, batch_out, &len, NULL, 0) == 0 && len == sizeof(*batch_out);
 }
 
 static void *
@@ -1430,64 +1463,129 @@ pen_thread(void *ctx)
     }
     g_pen_diag.stage = 2u;
     push_pen_diag();
-    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [pen] opened Liuqin Stylus (0x0d/0x20) polar=%u",
-        g_pen_diag.polar_api);
+    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [pen] opened Liuqin Stylus (0x0d/0x20) polar=%u float=%u",
+        g_pen_diag.polar_api, pIOHIDEventSetFloatValue != NULL ? 1u : 0u);
+
+    int pen_mib[4] = {0, 0, 0, 0};
+    size_t pen_mib_len = 4;
+    bool has_pen_mib = (sysctlnametomib(LIUQIN_SLPI_PEN_SYSCTL, pen_mib, &pen_mib_len) == 0);
+
+    mach_timebase_info_data_t tb = {0, 0};
+    mach_timebase_info(&tb);
+    const double tick_to_ms = (tb.denom ? ((double)tb.numer / (double)tb.denom) : 1.0) * 1e-6;
 
     bool primed = false;
     bool have_prev = false;
     bool in_range = false;
     uint32_t last_seq = 0;
     uint32_t log_budget = 20;
+    double last_move_ms = 0.0;
     unsigned ticks = 0;
     struct liuqin_pen_sample prev;
     memset(&prev, 0, sizeof(prev));
 
     for (;;) {
-        struct liuqin_pen_batch batch;
-        size_t len = sizeof(batch);
-        if (sysctlbyname(LIUQIN_SLPI_PEN_SYSCTL, &batch, &len, NULL, 0) != 0 || len != sizeof(batch)) {
+        uint32_t wseq = 0;
+        if (!read_pen_seq(pen_mib, pen_mib_len, has_pen_mib, &wseq)) {
+            if (!has_pen_mib) {
+                pen_mib_len = 4;
+                has_pen_mib = (sysctlnametomib(LIUQIN_SLPI_PEN_SYSCTL, pen_mib, &pen_mib_len) == 0);
+            }
             usleep(20000);
             continue;
         }
         if (!primed) {
-            last_seq = batch.write_seq;
+            last_seq = wseq;
             primed = true;
-            usleep(8000);
+            usleep(16000);
             continue;
         }
+        if (wseq == last_seq) {
+            usleep(in_range ? 4000 : 16000);
+            continue;
+        }
+
+        struct liuqin_pen_batch batch;
+        if (!read_pen_batch(pen_mib, pen_mib_len, has_pen_mib, &batch)) {
+            usleep(in_range ? 4000 : 16000);
+            continue;
+        }
+
+        const double now_ms = (double)mach_absolute_time() * tick_to_ms;
         uint32_t cnt = batch.count;
         if (cnt > LIUQIN_PEN_RING_CAP) cnt = LIUQIN_PEN_RING_CAP;
+
+        bool has_pending = false;
+        struct liuqin_pen_sample pending;
+        memset(&pending, 0, sizeof(pending));
+
         for (uint32_t i = 0; i < cnt; ++i) {
             const struct liuqin_pen_sample *cur = &batch.entries[i];
             if (cur->seq <= last_seq) {
                 continue;
             }
             last_seq = cur->seq;
-            const bool transition = !have_prev || cur->range != prev.range || cur->touch != prev.touch;
-            if (send_pen_event(stylus, cur, have_prev ? &prev : NULL)) {
-                g_pen_diag.dispatched++;
-                if (g_pen_diag.stage < 3u) {
-                    g_pen_diag.stage = 3u;
-                    push_pen_diag();
+            const bool transition = !have_prev ||
+                cur->range != prev.range ||
+                cur->touch != prev.touch ||
+                cur->buttons != prev.buttons;
+            if (transition) {
+                if (send_pen_event(stylus, cur, have_prev ? &prev : NULL)) {
+                    g_pen_diag.dispatched++;
+                    if (g_pen_diag.stage < 3u) {
+                        g_pen_diag.stage = 3u;
+                        push_pen_diag();
+                    }
+                } else {
+                    g_pen_diag.refused++;
                 }
+                if (log_budget > 0) {
+                    --log_budget;
+                    os_log_error(OS_LOG_DEFAULT,
+                        "LiuqinSensorsHID: [pen] rng=%u tch=%u xy=%d,%d p=%u tilt=%d,%d btn=%u disp=%u ref=%u",
+                        cur->range, cur->touch, cur->x, cur->y, cur->pressure,
+                        cur->tilt_x, cur->tilt_y, cur->buttons, g_pen_diag.dispatched, g_pen_diag.refused);
+                }
+                prev = *cur;
+                have_prev = true;
+                in_range = (cur->range != 0);
+                last_move_ms = now_ms;
+                has_pending = false;
             } else {
-                g_pen_diag.refused++;
+                pending = *cur;
+                has_pending = true;
             }
-            if (transition && log_budget > 0) {
-                --log_budget;
-                os_log_error(OS_LOG_DEFAULT,
-                    "LiuqinSensorsHID: [pen] rng=%u tch=%u xy=%d,%d p=%u tilt=%d,%d btn=%u disp=%u ref=%u",
-                    cur->range, cur->touch, cur->x, cur->y, cur->pressure,
-                    cur->tilt_x, cur->tilt_y, cur->buttons, g_pen_diag.dispatched, g_pen_diag.refused);
-            }
-            prev = *cur;
-            have_prev = true;
-            in_range = (cur->range != 0);
         }
-        if ((++ticks % (in_range ? 250u : 125u)) == 0u) {
+
+        if (has_pending) {
+            bool emit = false;
+            if (pending.touch) {
+                emit = (now_ms - last_move_ms >= 8.0);
+            } else {
+                const int dx = abs(pending.x - prev.x);
+                const int dy = abs(pending.y - prev.y);
+                const int dtx = abs((int)pending.tilt_x - (int)prev.tilt_x);
+                const int dty = abs((int)pending.tilt_y - (int)prev.tilt_y);
+                const bool moved = (dx >= 6 || dy >= 6 || dtx >= 2 || dty >= 2);
+                emit = moved && (now_ms - last_move_ms >= 16.0);
+            }
+            if (emit) {
+                if (send_pen_event(stylus, &pending, have_prev ? &prev : NULL)) {
+                    g_pen_diag.dispatched++;
+                } else {
+                    g_pen_diag.refused++;
+                }
+                prev = pending;
+                have_prev = true;
+                in_range = (pending.range != 0);
+                last_move_ms = now_ms;
+            }
+        }
+
+        if ((++ticks % (in_range ? 250u : 60u)) == 0u) {
             push_pen_diag();
         }
-        usleep(in_range ? 4000 : 8000);
+        usleep(in_range ? 4000 : 16000);
     }
     return NULL;
 }
@@ -1574,10 +1672,21 @@ sensors_thread(void *unused)
     unsigned ticks = 0;
     bool running_marked = false;
 
+    int slpi_mib[4] = {0, 0, 0, 0};
+    size_t slpi_mib_len = 4;
+    bool has_slpi_mib = (sysctlnametomib(LIUQIN_SLPI_SAMPLE_SYSCTL, slpi_mib, &slpi_mib_len) == 0);
+
     for (;;) {
         struct liuqin_slpi_sample s;
         size_t len = sizeof(s);
-        if (sysctlbyname(LIUQIN_SLPI_SAMPLE_SYSCTL, &s, &len, NULL, 0) != 0 || len != sizeof(s)) {
+        int sr = has_slpi_mib
+            ? sysctl(slpi_mib, (u_int)slpi_mib_len, &s, &len, NULL, 0)
+            : sysctlbyname(LIUQIN_SLPI_SAMPLE_SYSCTL, &s, &len, NULL, 0);
+        if (sr != 0 || len != sizeof(s)) {
+            if (!has_slpi_mib) {
+                slpi_mib_len = 4;
+                has_slpi_mib = (sysctlnametomib(LIUQIN_SLPI_SAMPLE_SYSCTL, slpi_mib, &slpi_mib_len) == 0);
+            }
             g_diag.last_err = errno ? errno : EIO;
             if ((ticks++ % 80u) == 0u) push_diag();
             usleep(100000);
