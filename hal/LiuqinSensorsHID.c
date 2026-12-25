@@ -61,6 +61,7 @@ static IOHIDEventRef (*pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation
     double, double, double, double, double, double, double, double,
     uint32_t, uint32_t, uint32_t);
 static IOHIDEventRef (*pIOHIDEventCreateGenericGestureEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t);
+static void (*pIOHIDEventSetPhase)(IOHIDEventRef, uint16_t);
 
 #define HID_CLIENT_SIMPLE            4
 #define HID_CLIENT_RATE_CONTROLLED   3
@@ -91,8 +92,11 @@ static IOHIDEventRef (*pIOHIDEventCreateGenericGestureEvent)(CFAllocatorRef, uin
 #define LIUQIN_STYLUS_PATH_INDEX     11
 #define LIUQIN_STYLUS_MAX_FORCE      500.0f
 #define LIUQIN_STYLUS_MAX_HOVER_Z    12.0
-#define FIELD_GENERIC_GESTURE_TAP_COUNT 0x270002
-#define GENERIC_GESTURE_TYPE_TAP        1u
+#define FIELD_GENERIC_GESTURE_TAP_COUNT 0x270001
+#define GENERIC_GESTURE_TYPE_TAP        0u
+#define GENERIC_GESTURE_TYPE_SQUEEZE    5u
+#define HID_EVENT_PHASE_BEGAN           1u
+#define HID_EVENT_PHASE_ENDED           4u
 
 struct virt_service {
     const char *label;
@@ -1379,6 +1383,9 @@ resolve_symbols(void)
     pIOHIDEventCreateGenericGestureEvent =
         (__typeof__(pIOHIDEventCreateGenericGestureEvent))dlsym(
             RTLD_DEFAULT, "IOHIDEventCreateGenericGestureEvent");
+    pIOHIDEventSetPhase =
+        (__typeof__(pIOHIDEventSetPhase))dlsym(
+            RTLD_DEFAULT, "IOHIDEventSetPhase");
     return true;
 }
 
@@ -1607,6 +1614,29 @@ send_pen_double_tap(IOHIDServiceClientRef stylus, uint64_t ts)
         return false;
     }
     pIOHIDEventSetIntegerValue(ev, FIELD_GENERIC_GESTURE_TAP_COUNT, 2);
+    if (pIOHIDEventSetPhase) {
+        pIOHIDEventSetPhase(ev, HID_EVENT_PHASE_ENDED);
+    }
+    pIOHIDEventSetIntegerValue(ev, FIELD_IS_BUILT_IN, 1);
+    Boolean sent = pIOHIDVirtualServiceClientDispatchEvent(stylus, ev);
+    CFRelease(ev);
+    return sent;
+}
+
+static bool
+send_pen_squeeze(IOHIDServiceClientRef stylus, uint64_t ts, uint16_t phase)
+{
+    if (!stylus || !pIOHIDEventCreateGenericGestureEvent) {
+        return false;
+    }
+    IOHIDEventRef ev = pIOHIDEventCreateGenericGestureEvent(
+        NULL, ts ? ts : mach_absolute_time(), GENERIC_GESTURE_TYPE_SQUEEZE, 0u);
+    if (!ev) {
+        return false;
+    }
+    if (pIOHIDEventSetPhase) {
+        pIOHIDEventSetPhase(ev, phase);
+    }
     pIOHIDEventSetIntegerValue(ev, FIELD_IS_BUILT_IN, 1);
     Boolean sent = pIOHIDVirtualServiceClientDispatchEvent(stylus, ev);
     CFRelease(ev);
@@ -1678,6 +1708,8 @@ pen_thread(void *ctx)
     uint32_t tap_log_budget = 20;
     double last_move_ms = 0.0;
     double last_tap_ms = -1000.0;
+    double last_squeeze_ms = -1000.0;
+    bool squeeze_active = false;
     struct liuqin_pen_sample prev;
     memset(&prev, 0, sizeof(prev));
 
@@ -1745,7 +1777,8 @@ pen_thread(void *ctx)
                 }
                 const uint8_t prev_btn = have_prev ? prev.buttons : 0u;
                 const uint8_t pressed = (uint8_t)(cur->buttons & (uint8_t)~prev_btn);
-                if (pressed != 0u && (now_ms - last_tap_ms >= 250.0)) {
+                const uint8_t released = (uint8_t)(prev_btn & (uint8_t)~cur->buttons);
+                if ((pressed & 0x01u) && (now_ms - last_tap_ms >= 250.0)) {
                     bool tap_sent = send_pen_double_tap(stylus, cur->time);
                     last_tap_ms = now_ms;
                     if (tap_sent) {
@@ -1756,8 +1789,39 @@ pen_thread(void *ctx)
                     if (tap_log_budget > 0) {
                         --tap_log_budget;
                         os_log_error(OS_LOG_DEFAULT,
-                            "LiuqinSensorsHID: [pen] barrel btn=0x%x -> double-tap sent=%d",
-                            (unsigned)pressed, (int)tap_sent);
+                            "LiuqinSensorsHID: [pen] btn1(0x01) -> double-tap(250) sent=%d",
+                            (int)tap_sent);
+                    }
+                }
+                if ((pressed & 0x02u) && !squeeze_active && (now_ms - last_squeeze_ms >= 200.0)) {
+                    bool sq_sent = send_pen_squeeze(stylus, cur->time, HID_EVENT_PHASE_BEGAN);
+                    squeeze_active = true;
+                    last_squeeze_ms = now_ms;
+                    if (sq_sent) {
+                        g_pen_diag.dispatched++;
+                    } else {
+                        g_pen_diag.refused++;
+                    }
+                    if (tap_log_budget > 0) {
+                        --tap_log_budget;
+                        os_log_error(OS_LOG_DEFAULT,
+                            "LiuqinSensorsHID: [pen] btn2(0x02) -> squeeze(251) began sent=%d",
+                            (int)sq_sent);
+                    }
+                }
+                if ((released & 0x02u) && squeeze_active) {
+                    bool sq_sent = send_pen_squeeze(stylus, cur->time, HID_EVENT_PHASE_ENDED);
+                    squeeze_active = false;
+                    if (sq_sent) {
+                        g_pen_diag.dispatched++;
+                    } else {
+                        g_pen_diag.refused++;
+                    }
+                    if (tap_log_budget > 0) {
+                        --tap_log_budget;
+                        os_log_error(OS_LOG_DEFAULT,
+                            "LiuqinSensorsHID: [pen] btn2(0x02) -> squeeze(251) ended sent=%d",
+                            (int)sq_sent);
                     }
                 }
                 prev = *cur;
