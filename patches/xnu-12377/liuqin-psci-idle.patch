@@ -1,0 +1,119 @@
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -38,6 +38,7 @@
+ #include <kern/percpu.h>
+ #include <kern/thread.h>
+ #include <kern/timer_queue.h>
++#include <kern/timer_call.h>
+ #include <kern/cpc.h>
+ #include <kern/monotonic.h>
+ #include <arm/cpu_data.h>
+@@ -99,6 +100,49 @@
+ #else
+ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
+ #endif
++/*
++ * liuqin (ported from UniXNU-sheng): opt-in platform CPU idle power-down hooks
++ * (installed by ArmCpu when armcpu-psci-idle != 0).
++ */
++boolean_t (*arm64_platform_idle_enter_hook)(cpu_id_t cpu_id, boolean_t no_local_timer,
++    boolean_t (*migrate_local_timers)(void)) = NULL;
++void (*arm64_platform_idle_resume_hook)(cpu_id_t cpu_id) = NULL;
++
++static void
++sheng_clean_poc(const void *start, size_t length)
++{
++	uint64_t ctr;
++	__asm__ volatile ("mrs %0, ctr_el0" : "=r" (ctr));
++	uintptr_t line = (uintptr_t)4 << ((ctr >> 16) & 15);
++	uintptr_t addr = (uintptr_t)start & ~(line - 1);
++	uintptr_t end = (uintptr_t)start + length;
++	for (; addr < end; addr += line) {
++		__asm__ volatile ("dc cvac, %0" :: "r" (addr) : "memory");
++	}
++	__builtin_arm_dsb(DSB_SY);
++}
++
++static boolean_t
++sheng_idle_migrate_timers(void)
++{
++	cpu_data_t *cdp = getCpuDatap();
++	processor_t processor = current_processor();
++	if (cdp == &BootCpuData ||
++	    cdp->idle_timer_deadline != 0ULL ||
++	    running_timers_deadline(processor) != EndOfAllTime) {
++		return FALSE;
++	}
++	if (cdp->rtclock_timer.deadline == EndOfAllTime) {
++		return TRUE;
++	}
++	int moved = timer_queue_migrate(&cdp->rtclock_timer.queue, &BootCpuData.rtclock_timer.queue);
++	if (moved > 0) {
++		cdp->rtclock_timer.deadline = EndOfAllTime;
++		setPop(EndOfAllTime);
++		return TRUE;
++	}
++	return FALSE;
++}
+ extern void arm64_force_wfi_clock_gate(void);
+ #if defined(APPLETYPHOON)
+ // <rdar://problem/15827409>
+@@ -608,11 +652,22 @@
+ 		typhoon_prepare_for_wfi();
+ #endif
+ 		__builtin_arm_dsb(DSB_SY);
++		boolean_t idle_handled = FALSE;
++		if (arm64_platform_idle_enter_hook != NULL) {
++			boolean_t no_local_timer = (cpu_data_ptr != &BootCpuData &&
++			    cpu_data_ptr->idle_timer_deadline == 0ULL &&
++			    cpu_data_ptr->rtclock_timer.deadline == EndOfAllTime &&
++			    running_timers_deadline(processor) == EndOfAllTime);
++			idle_handled = arm64_platform_idle_enter_hook(cpu_data_ptr->cpu_id,
++			    no_local_timer, sheng_idle_migrate_timers);
++		}
++		if (!idle_handled) {
+ #if HAS_RETENTION_STATE
+-		arm64_retention_wfi();
++			arm64_retention_wfi();
+ #else
+-		__builtin_arm_wfi();
+-#endif
++			__builtin_arm_wfi();
++#endif
++		}
+ 
+ #if defined(APPLETYPHOON)
+ 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
+@@ -664,6 +719,10 @@
+ 	/* Back from WFI, unlock OSLAR and EDLAR. */
+ 	if (from_reset) {
+ 		configure_coresight_registers(cpu_data_ptr);
++		ClearIdlePop(FALSE);
++		if (arm64_platform_idle_resume_hook != NULL) {
++			arm64_platform_idle_resume_hook(cpu_data_ptr->cpu_id);
++		}
+ 	}
+ 
+ #if CONFIG_CPU_COUNTERS
+@@ -1111,6 +1170,10 @@
+ #endif /* CONFIG_CPU_COUNTERS */
+ 		extern void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
+ 		if (arm64_platform_sleep_hook != NULL) {
++			sheng_clean_poc(cpu_data_ptr, sizeof(cpu_data_t));
++			sheng_clean_poc(CpuDataEntries, sizeof(CpuDataEntries));
++			sheng_clean_poc(&cpu_ttep, sizeof(cpu_ttep));
++			sheng_clean_poc(&wake_abstime, sizeof(wake_abstime));
+ 			arm64_platform_sleep_hook(TRUE);
+ 			arm_init_cpu(cpu_data_ptr, 0);
+ 		}
+@@ -1284,6 +1347,9 @@
+ 	cpu_data_ptr->cpu_reset_handler = resume_idle_cpu_paddr;
+ #endif
+ 	clean_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
++	sheng_clean_poc(cpu_data_ptr, sizeof(cpu_data_t));
++	sheng_clean_poc(CpuDataEntries, sizeof(CpuDataEntries));
++	sheng_clean_poc(&cpu_ttep, sizeof(cpu_ttep));
+ }
+ 
+ _Atomic uint32_t cpu_idle_count = 0;

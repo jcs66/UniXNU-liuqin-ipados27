@@ -131,6 +131,8 @@ void seIrq(void *context) {
 }
 }  // namespace
 
+extern "C" volatile uint32_t native_legacy_panel_off = 0;
+
 class ShengBacklight : public IOService {
     OSDeclareDefaultStructors(ShengBacklight)
     // What one engine is doing: reading the level at start, then writing LSB and MSB of the newest level asked for.
@@ -230,6 +232,7 @@ class ShengBacklight : public IOService {
                 e.blEnWritten = e.sendingBlEn;
                 e.blEnRetries = 0;
                 const uint8_t val = e.sendingBlEn ? (uint8_t)(e.blEnInit | kBlEnBit) : (uint8_t)(e.blEnInit & (uint8_t)(~kBlEnBit));
+                __atomic_store_n(&native_legacy_panel_off, e.sendingBlEn == 0 ? 1u : 0u, __ATOMIC_RELEASE);
                 IOLog("liuqin backlight: BL_EN -> %d (reg=0x%02x tgt=%u)\n", (int)e.sendingBlEn, (unsigned)val, target);
                 if (e.sendingBlEn == 1 && e.written != (int32_t)target) {
                     e.sending = target;
@@ -677,6 +680,7 @@ extern "C" void sheng_backlight_lid(bool closed) {
 // and restores lastLitLevel on every wake.
 extern "C" void sheng_display_standby_notify(bool off) {
     const uint32_t next = off ? 1u : 0u;
+    __atomic_store_n(&native_legacy_panel_off, next, __ATOMIC_RELEASE);
     if (__atomic_exchange_n(&gDisplayBlanked, next, __ATOMIC_ACQ_REL) == next) return;
     IOLog("liuqin backlight: display %s, panel %s\n", off ? "blanked" : "active", off ? "dark" : "restored");
     if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);

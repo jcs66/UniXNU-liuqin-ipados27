@@ -17,6 +17,9 @@
 
 /* ArmCpu strong hooks required for static arm64e kernel linking (zero DYLD_CHAINED_IMPORT). */
 void (*arm64_platform_sleep_hook)(int boot_cpu) = 0;
+volatile uint32_t sheng_system_sleeping = 0;
+volatile uint32_t native_external_display_active = 0;
+int sheng_sched_has_active_gpu_render(void) { return 0; }
 __attribute__((weak, visibility("hidden"))) void *sheng_pmu_fixup = 0;
 __attribute__((weak, visibility("hidden"))) int unixnu_armcpu_spi_mask_refuse(unsigned int irq, int refuse)
 {

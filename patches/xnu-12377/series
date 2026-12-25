@@ -22,6 +22,7 @@ window-outside-memory-adoption.patch
 arm64-memorystatus-idle-warn.patch
 arm64-ui-critical-tg-ageout.patch
 liuqin-platform-sleep-hook.patch
+liuqin-psci-idle.patch
 liuqin-media-audio-session.patch
 liuqin-union-one-volume.patch
 liuqin-union-mkdir-eexist.patch
