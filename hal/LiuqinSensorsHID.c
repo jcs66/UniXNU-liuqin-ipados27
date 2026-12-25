@@ -60,6 +60,7 @@ static IOHIDEventRef (*pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation
     CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t,
     double, double, double, double, double, double, double, double,
     uint32_t, uint32_t, uint32_t);
+static IOHIDEventRef (*pIOHIDEventCreateGenericGestureEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t);
 
 #define HID_CLIENT_SIMPLE            4
 #define HID_CLIENT_RATE_CONTROLLED   3
@@ -90,6 +91,8 @@ static IOHIDEventRef (*pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation
 #define LIUQIN_STYLUS_PATH_INDEX     11
 #define LIUQIN_STYLUS_MAX_FORCE      500.0f
 #define LIUQIN_STYLUS_MAX_HOVER_Z    12.0
+#define FIELD_GENERIC_GESTURE_TAP_COUNT 0x270002
+#define GENERIC_GESTURE_TYPE_TAP        1u
 
 struct virt_service {
     const char *label;
@@ -1373,6 +1376,9 @@ resolve_symbols(void)
     pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation =
         (__typeof__(pIOHIDEventCreateDigitizerStylusEventWithPolarOrientation))dlsym(
             RTLD_DEFAULT, "IOHIDEventCreateDigitizerStylusEventWithPolarOrientation");
+    pIOHIDEventCreateGenericGestureEvent =
+        (__typeof__(pIOHIDEventCreateGenericGestureEvent))dlsym(
+            RTLD_DEFAULT, "IOHIDEventCreateGenericGestureEvent");
     return true;
 }
 
@@ -1590,6 +1596,24 @@ send_pen_event(IOHIDServiceClientRef stylus, const struct liuqin_pen_sample *cur
 }
 
 static bool
+send_pen_double_tap(IOHIDServiceClientRef stylus, uint64_t ts)
+{
+    if (!stylus || !pIOHIDEventCreateGenericGestureEvent) {
+        return false;
+    }
+    IOHIDEventRef ev = pIOHIDEventCreateGenericGestureEvent(
+        NULL, ts ? ts : mach_absolute_time(), GENERIC_GESTURE_TYPE_TAP, 0u);
+    if (!ev) {
+        return false;
+    }
+    pIOHIDEventSetIntegerValue(ev, FIELD_GENERIC_GESTURE_TAP_COUNT, 2);
+    pIOHIDEventSetIntegerValue(ev, FIELD_IS_BUILT_IN, 1);
+    Boolean sent = pIOHIDVirtualServiceClientDispatchEvent(stylus, ev);
+    CFRelease(ev);
+    return sent;
+}
+
+static bool
 read_pen_seq(const int *mib, size_t mib_len, bool has_mib, uint32_t *wseq_out)
 {
     size_t len = sizeof(*wseq_out);
@@ -1633,8 +1657,9 @@ pen_thread(void *ctx)
     }
     g_pen_diag.stage = 2u;
     push_pen_diag();
-    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [pen] opened Liuqin Stylus (0x0d/0x20) polar=%u float=%u",
-        g_pen_diag.polar_api, pIOHIDEventSetFloatValue != NULL ? 1u : 0u);
+    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [pen] opened Liuqin Stylus (0x0d/0x20) polar=%u float=%u gg=%u",
+        g_pen_diag.polar_api, pIOHIDEventSetFloatValue != NULL ? 1u : 0u,
+        pIOHIDEventCreateGenericGestureEvent != NULL ? 1u : 0u);
 
     int pen_mib[4] = {0, 0, 0, 0};
     size_t pen_mib_len = 4;
@@ -1650,7 +1675,9 @@ pen_thread(void *ctx)
     bool in_touch = false;
     uint32_t last_seq = 0;
     uint32_t log_budget = 20;
+    uint32_t tap_log_budget = 20;
     double last_move_ms = 0.0;
+    double last_tap_ms = -1000.0;
     struct liuqin_pen_sample prev;
     memset(&prev, 0, sizeof(prev));
 
@@ -1715,6 +1742,23 @@ pen_thread(void *ctx)
                         "LiuqinSensorsHID: [pen] rng=%u tch=%u xy=%d,%d p=%u tilt=%d,%d btn=%u disp=%u ref=%u",
                         cur->range, cur->touch, cur->x, cur->y, cur->pressure,
                         cur->tilt_x, cur->tilt_y, cur->buttons, g_pen_diag.dispatched, g_pen_diag.refused);
+                }
+                const uint8_t prev_btn = have_prev ? prev.buttons : 0u;
+                const uint8_t pressed = (uint8_t)(cur->buttons & (uint8_t)~prev_btn);
+                if (pressed != 0u && (now_ms - last_tap_ms >= 250.0)) {
+                    bool tap_sent = send_pen_double_tap(stylus, cur->time);
+                    last_tap_ms = now_ms;
+                    if (tap_sent) {
+                        g_pen_diag.dispatched++;
+                    } else {
+                        g_pen_diag.refused++;
+                    }
+                    if (tap_log_budget > 0) {
+                        --tap_log_budget;
+                        os_log_error(OS_LOG_DEFAULT,
+                            "LiuqinSensorsHID: [pen] barrel btn=0x%x -> double-tap sent=%d",
+                            (unsigned)pressed, (int)tap_sent);
+                    }
                 }
                 prev = *cur;
                 have_prev = true;
