@@ -90,6 +90,13 @@ PongGpuStatus PongAdrenoGmuHoldGpu(PongGpuGmuDevice *,PongGpuPowerResult *);
 /* Live HFI GX/BW performance vote (message 30) for Adreno 730 DCVS:
  * gpu_index is 1..13 (220..900 MHz), bus_index is 1..11 (DDR bandwidth table). */
 PongGpuStatus PongAdrenoGmuVotePerfLevel(PongGpuGmuDevice *,unsigned gpu_index,unsigned bus_index);
+/* Enable GMU IFPC via HFI_H2F_FEATURE_CTRL (id=11, feature=9, hyst=0x1680).
+ * Non-poisoning on firmware rejection so the GPU continues without IFPC. */
+PongGpuStatus PongAdrenoGmuEnableIfpc(PongGpuGmuDevice *,uint32_t *firmware_error);
+/* Release/re-acquire OOB_GPU (bit 31 clear / bit 30 set + ACK bit 31) so GMU
+ * can collapse GX_GDSC while screen is off and wake GX before rendering resumes. */
+PongGpuStatus PongAdrenoGmuReleaseOob(PongGpuGmuDevice *);
+PongGpuStatus PongAdrenoGmuAcquireOob(PongGpuGmuDevice *);
 #ifdef __cplusplus
 }
 #endif

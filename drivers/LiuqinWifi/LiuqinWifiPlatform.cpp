@@ -742,9 +742,46 @@ void worker(void *,wait_result_t) {
    }
    {
     static uint64_t blankSince;
+    static unsigned aspmMode = 99u;
+    static bool aspmActive = false;
+    static bool aspmLogged = false;
+    if (aspmMode == 99u) {
+     aspmMode = 0u;
+     PE_parse_boot_argn("wifi-aspm", &aspmMode, sizeof aspmMode);
+    }
+    auto applyAspmL1 = [&](bool enable) {
+     if (aspmActive == enable || !dbi.v || !cfg.v || !pcieCap) return;
+     const uint32_t rpCap = dbi.r(0x7c), epCap = cfg.r(pcieCap + 0x0c);
+     const bool l1Supported = (((rpCap >> 10) & 2u) != 0) && (((epCap >> 10) & 2u) != 0);
+     if (!l1Supported) return;
+     const uint16_t clkPmBit = ((epCap & (1u << 18)) != 0) ? 0x100u : 0u;
+     uint32_t rpCtl = dbi.r(0x80), epCtl = 0;
+     if (cfgRead(int(0x80000010u), 2, &epCtl) != 0) return;
+     if (enable) {
+      // PCIe spec 5.4.1.3: enable L1 on Root Port (Upstream) first, then Endpoint (Downstream).
+      dbi.w(0x80, (rpCtl & ~3u) | 2u);
+      __asm__ volatile("dsb sy" ::: "memory");
+      (void)cfgWrite(int(0x80000010u), 2, (epCtl & ~3u) | 2u | clkPmBit);
+     } else {
+      // Disable Endpoint first, then Root Port.
+      (void)cfgWrite(int(0x80000010u), 2, epCtl & ~(3u | 0x100u));
+      dbi.w(0x80, rpCtl & ~3u);
+      __asm__ volatile("dsb sy" ::: "memory");
+     }
+     aspmActive = enable;
+     if (!aspmLogged) {
+      aspmLogged = true;
+      uint32_t epAfter = 0;
+      (void)cfgRead(int(0x80000010u), 2, &epAfter);
+      IOLog("PongWifi: ASPM L1 %s (rp_lnkctl=0x%x ep_lnkctl=0x%x rp_cap=0x%x ep_cap=0x%x)\n",
+            enable ? "ON" : "OFF", dbi.r(0x80) & 0xffffu, epAfter & 0xffffu, rpCap, epCap);
+     }
+    };
     const bool blanked = (&sheng_display_is_blanked != nullptr) && sheng_display_is_blanked() != 0;
+    if (net && aspmMode >= 2u && !aspmActive) applyAspmL1(true);
     if (!blanked) {
      blankSince = 0;
+     if (aspmMode == 1u && aspmActive) applyAspmL1(false);
      if (net && &nw_wifi_apply_ps != nullptr) {
       int r = nw_wifi_apply_ps(0);
       native_wifi_stats[13] = (r == 0) ? 0 : r;
@@ -754,6 +791,7 @@ void worker(void *,wait_result_t) {
      if (net && st.state == NW_STA_UP && (now() - blankSince) >= 2000 && &nw_wifi_apply_ps != nullptr) {
       int r = nw_wifi_apply_ps(1);
       native_wifi_stats[13] = (r == 0) ? 1 : r;
+      if (aspmMode == 1u && !aspmActive) applyAspmL1(true);
      }
     }
    }

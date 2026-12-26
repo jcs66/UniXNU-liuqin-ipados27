@@ -405,11 +405,27 @@ static bool hardware_init()
     uint32_t values[count] = {};
     for (unsigned i = 0; i < count; i++) values[i] = rd(PongCpRestore[i]);
     const uint32_t dynamic[] = {0, GEN7_RBBM_PERFCTR_CNTL, 1};
+    unsigned gpu_ifpc = 0;
+    PE_parse_boot_argn("gpu-ifpc", &gpu_ifpc, sizeof(gpu_ifpc));
+    constexpr unsigned protectCount = sizeof(PongCpProtect) / sizeof(*PongCpProtect);
+    constexpr unsigned ifpcMax = 4u + protectCount;
+    uint32_t ifpcRegs[ifpcMax] = {};
+    uint32_t ifpcVals[ifpcMax] = {};
+    uint32_t ifpcCount = 0;
+    if (gpu_ifpc) {
+        ifpcRegs[ifpcCount++] = GEN7_TPL1_NC_MODE_CNTL;
+        ifpcRegs[ifpcCount++] = GEN7_RBBM_PERFCTR_CNTL;
+        ifpcRegs[ifpcCount++] = GEN7_CP_DBG_ECO_CNTL;
+        ifpcRegs[ifpcCount++] = GEN7_CP_PROTECT_CNTL;
+        for (unsigned i = 0; i < protectCount; ++i) ifpcRegs[ifpcCount++] = PongCpProtect[i][0];
+        for (unsigned i = 0; i < ifpcCount; ++i) ifpcVals[i] = rd(ifpcRegs[i]);
+    }
     size_t written = 0;
     static uint8_t pwrup_buf[GpuPageBytes];
     bzero(pwrup_buf, sizeof(pwrup_buf));
-    const NativeAdrenoPwrupCounts counts = {0, count, 1};
-    if (NativeAdrenoPwrupList::pack(counts, nullptr, nullptr, PongCpRestore, values, dynamic,
+    const NativeAdrenoPwrupCounts counts = {ifpcCount, count, 1};
+    if (NativeAdrenoPwrupList::pack(counts, ifpcCount ? ifpcRegs : nullptr, ifpcCount ? ifpcVals : nullptr,
+                                    PongCpRestore, values, dynamic,
                                     pwrup_buf, sizeof(pwrup_buf), &written))
         return false;
     for (size_t i = 0; i < sizeof(pwrup_buf); ++i) gpu->gpu_cpu[3][i] = pwrup_buf[i];

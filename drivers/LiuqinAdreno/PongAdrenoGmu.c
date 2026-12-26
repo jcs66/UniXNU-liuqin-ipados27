@@ -298,3 +298,60 @@ PongGpuStatus PongAdrenoGmuVotePerfLevel(PongGpuGmuDevice *d,unsigned gpu_index,
     }
     return PongGpuTimeout;
 }
+
+PongGpuStatus PongAdrenoGmuEnableIfpc(PongGpuGmuDevice *d,uint32_t *firmware_error)
+{
+    if(firmware_error)*firmware_error=0;
+    if(!d || !d->power_started || d->poisoned || d->hfi.poisoned || d->hfi.pending_header)
+        return PongGpuPrerequisite;
+    PongGpuStatus status=healthy(d);
+    if(status)return status;
+    /* Mainline Linux a6xx_hfi.c: HFI_H2F_FEATURE_CTRL(11), HFI_FEATURE_IFPC(9), enable=1, IFPC_LONG_HYST(0x1680). */
+    uint32_t payload[3]={9u,1u,0x1680u};
+    uint32_t header=0,output[16],fw_err=0;
+    size_t count=0;
+    if(PongAdrenoHfiSend(&d->hfi,11,payload,3,&header)!=PongAdrenoHfiSuccess)return PongGpuIo;
+    for(unsigned n=0;n<200;n++) {
+        PongAdrenoHfiStatus hs=PongAdrenoHfiPoll(&d->hfi,output,16,&count,&fw_err);
+        if(hs==PongAdrenoHfiSuccess) {
+            if(firmware_error)*firmware_error=fw_err;
+            return fw_err?PongGpuFirmware:PongGpuSuccess;
+        }
+        if(hs!=PongAdrenoHfiEmpty)return PongGpuIo;
+        if(d->io.wait_us && d->io.wait_us(d->io.cookie,100))return PongGpuIo;
+    }
+    return PongGpuTimeout;
+}
+
+PongGpuStatus PongAdrenoGmuReleaseOob(PongGpuGmuDevice *d)
+{
+    if(!d || !d->power_started || d->poisoned)return PongGpuPrerequisite;
+    if(!d->gpu_held)return PongGpuSuccess;
+    PongGpuGmuResult mmio={0};
+    if(core_write(d,GEN7_GMU_HOST2GMU_INTR_SET,1u<<31,&mmio) || d->io.barrier(d->io.cookie))
+        return PongGpuIo;
+    d->gpu_held=0;
+    return PongGpuSuccess;
+}
+
+PongGpuStatus PongAdrenoGmuAcquireOob(PongGpuGmuDevice *d)
+{
+    if(!d || !d->power_started || d->poisoned)return PongGpuPrerequisite;
+    if(d->gpu_held)return PongGpuSuccess;
+    PongGpuGmuResult mmio={0};
+    PongGpuStatus status=healthy(d);
+    if(status)return status;
+    if(core_write(d,GEN7_GMU_GMU2HOST_INTR_CLR,1u<<31,&mmio) || d->io.barrier(d->io.cookie))
+        return PongGpuIo;
+    if(core_write(d,GEN7_GMU_HOST2GMU_INTR_SET,1u<<30,&mmio))
+        return PongGpuIo;
+    status=poll(d,GEN7_GMU_GMU2HOST_INTR_INFO,1u<<31,1u<<31,&mmio);
+    if(status) {
+        (void)core_write(d,GEN7_GMU_HOST2GMU_INTR_SET,1u<<31,&mmio);
+        return status;
+    }
+    if(core_write(d,GEN7_GMU_GMU2HOST_INTR_CLR,1u<<31,&mmio))
+        return PongGpuIo;
+    d->gpu_held=1;
+    return PongGpuSuccess;
+}
