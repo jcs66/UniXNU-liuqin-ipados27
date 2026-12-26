@@ -124,9 +124,9 @@ static void publishDigitizer(IORegistryEntry *driver) {
     driver->setProperty("Built-In",kOSBooleanTrue);driver->setProperty("DisplayIntegrated",kOSBooleanTrue);
     // backboardd (-[BKHIDDirectTouchEventProcessor processEvent:sender:dispatcher:], decoded from the target) drops a
     // digitizer event unless the sending service has PrimaryUsagePage 0x0D and PrimaryUsage 1, 4 or 0x20
-    // ("ignoring digitizer event ... from unsupported service"). The combined device lists its keyboard collection
-    // first, so the services would publish (1,6); publish Digitizer/Touch Screen on the services after they have
-    // matched (setting it on the device would change driver matching, which is observed to depend on the layout).
+    // ("ignoring digitizer event ... from unsupported service"). The touch-first composite descriptor already declares
+    // Digitizer/Touch Screen (0x0d/0x04) as its primary usage; keep this guard as a safety net if the event service
+    // still publishes another pair during startup (setting it on the device would change driver matching).
     driver->setProperty("PrimaryUsagePage",(unsigned long long)0x0d,32);driver->setProperty("PrimaryUsage",(unsigned long long)4,32);
     // backboardd's digitizer filter is {DeviceUsagePage, DeviceUsage, Built-In}; make the flag visible on the
     // interface (the event service's provider) as well, not only on the device two levels down.
@@ -135,15 +135,24 @@ static void publishDigitizer(IORegistryEntry *driver) {
         interface->setProperty("PrimaryUsagePage",(unsigned long long)0x0d,32);interface->setProperty("PrimaryUsage",(unsigned long long)4,32);
     }
 }
+static bool hasDigitizerProps(IORegistryEntry *driver) {
+    if(!hasDigitizerPair(driver))return false;
+    if(driver->getProperty("Built-In")!=kOSBooleanTrue || driver->getProperty("DisplayIntegrated")!=kOSBooleanTrue)return false;
+    if(IORegistryEntry *interface=driver->getParentEntry(gIOServicePlane)) {
+        if(interface->getProperty("Built-In")!=kOSBooleanTrue || interface->getProperty("DisplayIntegrated")!=kOSBooleanTrue)return false;
+    }
+    return true;
+}
 // backboardd caches the pair when it first sees the service, about 110 ms after the DriverKit driver writes (1,6) and registers it. When
 // backboardd is already matching at that moment, the once-per-second check is too late and every touch is dropped for the whole boot. This
-// thread closes that window: it checks every 2 ms until the service has been registered for 10 s, at most 180 s.
+// thread closes that window: it checks every 2 ms until the service has been registered for 10 s, at most 180 s. With the touch-first
+// composite descriptor the event service already publishes (0x0d,4); this remains as a safety net and ensures Built-In/DisplayIntegrated.
 static void digitizerPairGuard(void *context,wait_result_t) {
     IORegistryEntry *device=static_cast<IORegistryEntry *>(context);
     unsigned stopAt=180000;
     for(unsigned ms=0;ms<stopAt;ms+=2) {
         if(IORegistryEntry *driver=findEventDriver(device,4)) {
-            if(device->getProperty("Built-In") && !hasDigitizerPair(driver)) {
+            if(device->getProperty("Built-In") && !hasDigitizerProps(driver)) {
                 publishDigitizer(driver);
                 IOLog("[hid] digitizer usage pair published at +%u ms\n",ms);
             }
@@ -164,7 +173,7 @@ __attribute__((noinline)) void native_hid_live_checkpoint(IOService *device) {
         // iPadOS 27: the event service is the kernel side of a DriverKit driver, which publishes its own usage pair (1,6) after it
         // starts, later than the first check here; a pair read back as anything but (0x0d,4) is therefore published again.
         static IORegistryEntry *publishedFor;
-        if(device->getProperty("Built-In") && (publishedFor!=driver || !hasDigitizerPair(driver))) {
+        if(device->getProperty("Built-In") && (publishedFor!=driver || !hasDigitizerProps(driver))) {
             publishedFor=driver;
             publishDigitizer(driver);
         }

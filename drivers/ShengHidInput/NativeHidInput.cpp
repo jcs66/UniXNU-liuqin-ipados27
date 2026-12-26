@@ -401,11 +401,16 @@ public:
         unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)];
         size_t size;
         if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
+        else if(touchEnabled){
+            // Touch-first composite descriptor: the first top-level Application Collection determines
+            // PrimaryUsagePage/PrimaryUsage for AppleUserHIDEventDriver. Publishing Digitizer/Touch Screen
+            // (0x0d/0x04) before the Keyboard collection lets the event service register with the digitizer
+            // usage pair from the start, eliminating the digitizerPairGuard race with backboardd.
+            size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);
+            memcpy(combined+size,descriptor,sizeof(descriptor));size+=sizeof(descriptor);
+        }
         else{
             size=sizeof(descriptor);memcpy(combined,descriptor,size);
-            // Default: one device, keyboard collection first, digitizer second (the arrangement whose event driver
-            // and user client attach on hardware); the separate digitizer device is the opt-in touch-split.
-            if(touchEnabled){memcpy(combined+size,touchDescriptor,sizeof(touchDescriptor));size+=sizeof(touchDescriptor);}
         }
         *out=IOBufferMemoryDescriptor::withBytes(combined,size,kIODirectionNone);
         return *out?kIOReturnSuccess:kIOReturnNoMemory;
