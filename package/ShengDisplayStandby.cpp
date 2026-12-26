@@ -708,9 +708,9 @@ bool executeExitStandby(StandbyState *st, bool finalRestore) {
     }
 
     vblankResume(st);
-    // 6. Notify TouchProbe TDDI guard to confirm THP scanning is live.
-    if (false && !panelInitFailed) { /* liuqin NT36532 touch manages its own wake */
-        (void)0;
+    // 6. Notify TouchProbe TDDI guard to reload NT36532 touch firmware after SLEEP_OUT.
+    if (&sheng_touch_post_display_wake && !panelInitFailed) {
+        sheng_touch_post_display_wake();
     }
 
     const uint64_t ms = elapsedUs(t0) / 1000ull;

@@ -788,6 +788,13 @@ static void recordPaths(const nvt_touch_core &core, touch_trace_row frame) {
     IOLockUnlock(pathTrace.lock);
 }
 
+static volatile uint32_t gDisplayWakeSeq = 0;
+
+extern "C" void sheng_touch_post_display_wake(void) {
+    __atomic_fetch_add(&gDisplayWakeSeq, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gTouchIrqEvents);
+}
+
 static void touchIrq(void *) {
     if (!(gTouchPin[0xc / 4] & 1)) {native_touch_irq_stats[2] = native_touch_irq_stats[2] + 1; return;}
     gTouchPin[0xc / 4] = 0;
@@ -969,6 +976,8 @@ static void touchThread(void *, wait_result_t) {
         }
         if (!fwCount) {fail(8, -2); break;}
         struct nvt_fw_info info = {};
+        struct nvt_fw activeFw = {};
+        bool hasActiveFw = false;
         const char *chosenFw = fwNames[0];
         int dlResult = NVT_ERR_FW;
         for (unsigned fi = 0; fi < fwCount; ++fi) {
@@ -982,6 +991,8 @@ static void touchThread(void *, wait_result_t) {
             s->chip.reset_retries = 60;
             r = nvt_download_firmware(&s->chip, &fw);
             if (r) {dlResult = r; continue;}
+            activeFw = fw;
+            hasActiveFw = true;
             mark(*s, 10);
             r = nvt_get_fw_info(&s->chip, &info);
             chosenFw = fwNames[fi];
@@ -1025,6 +1036,7 @@ static void touchThread(void *, wait_result_t) {
         IOLog("liuqin touch: ready fw=%s ver=0x%02x pid=0x%04x %ux%u abs=%ux%u bit16=%u irq=%u\n",
               chosenFw, info.fw_ver, info.pid, info.x_num, info.y_num, absXMax, absYMax, is16Bit ? 1u : 0u, irqArmed ? 1u : 0u);
         uint32_t seen = gTouchIrqEvents;
+        uint32_t seenWake = __atomic_load_n(&gDisplayWakeSeq, __ATOMIC_ACQUIRE);
         unsigned prevCount = 0;
         bool prevPenRange = false;
         int lastPenX = 0, lastPenY = 0;
@@ -1044,9 +1056,27 @@ static void touchThread(void *, wait_result_t) {
             if (irqArmed) {
                 if (prevCount > 0 || prevPenRange) assert_wait_deadline((event_t)&gTouchIrqEvents, THREAD_UNINT, mach_absolute_time() + liftGuardTicks);
                 else assert_wait((event_t)&gTouchIrqEvents, THREAD_UNINT);
-                if (gTouchIrqEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
+                if (gTouchIrqEvents != seen || __atomic_load_n(&gDisplayWakeSeq, __ATOMIC_ACQUIRE) != seenWake) clear_wait(current_thread(), THREAD_AWAKENED);
                 else thread_block(THREAD_CONTINUE_NULL);
                 seen = gTouchIrqEvents;
+            }
+            const uint32_t curWake = __atomic_load_n(&gDisplayWakeSeq, __ATOMIC_ACQUIRE);
+            if (curWake != seenWake) {
+                seenWake = curWake;
+                if (prevCount > 0) {publish(0, nullptr); prevCount = 0;}
+                if (prevPenRange) {publishPen(0, 0, lastPenX, lastPenY, 0, 0, 0, 0); prevPenRange = false;}
+                if (hasActiveFw) {
+                    IOSleep(15);
+                    s->chip.reset_retries = 60;
+                    const int wr = nvt_download_firmware(&s->chip, &activeFw);
+                    struct nvt_fw_info wakeInfo = {};
+                    const int ir = (wr == 0) ? nvt_get_fw_info(&s->chip, &wakeInfo) : wr;
+                    if (wr == 0 && penWanted) enablePen(*s);
+                    IOLog("liuqin touch: post-display-wake reload=%d fw_info=%d ver=0x%02x pid=0x%04x\n",
+                          wr, ir, wakeInfo.fw_ver, wakeInfo.pid);
+                }
+                seen = gTouchIrqEvents;
+                continue;
             }
             native_touch_cost[0] = native_touch_cost[0] + 1;
             native_touch_loop_step = 1;
