@@ -1147,3 +1147,22 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
       ifnet_capabilities_enabled(ifp));
 #endif
 }
+
+extern "C" int sheng_wifi_get_ipv4(uint8_t out_ip[4]) {
+  if (!gIf || !out_ip) return -1;
+  ifaddr_t *addrs = nullptr;
+  if (ifnet_get_address_list_family(gIf, &addrs, AF_INET) != 0 || !addrs) return -1;
+  int found = -1;
+  for (size_t i = 0; addrs[i] != nullptr; ++i) {
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof sin);
+    if (ifaddr_address(addrs[i], reinterpret_cast<struct sockaddr *>(&sin), sizeof sin) == 0 &&
+        sin.sin_family == AF_INET && sin.sin_addr.s_addr != 0) {
+      memcpy(out_ip, &sin.sin_addr.s_addr, 4);
+      found = 0;
+      break;
+    }
+  }
+  ifnet_free_address_list(addrs);
+  return found;
+}

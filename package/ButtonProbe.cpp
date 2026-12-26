@@ -250,17 +250,23 @@ void buttonsThread(void *, wait_result_t) {
     uint64_t pollTicks = 0;
     nanoseconds_to_absolutetime(50000000ull, &pollTicks);   // 50 ms hybrid poll fallback (instant wake on IRQ)
     uint32_t seen = gEvents, last = 0;
-    // Stage 4 Deep Sleep M2/M3: register platform-sleep board callbacks once PON/SPMI is ready.
+    // Stage 4 Deep Sleep M2/M3 (+ optional Wi-Fi WoWLAN PCIe0 wake): register platform-sleep board callbacks once PON/SPMI is ready.
+    static ls_state_t gSleepState;
     unsigned psleep = 0;
     if (PE_parse_boot_argn("platform-sleep", &psleep, sizeof psleep) && psleep == 1) {
-        static ls_state_t gSleepState;
-        static const uint32_t kWakeSpis[1] = { 513u };  // SPMI arbiter (PMIC PON power key) only in M2/M3
+        unsigned wifiWow = 0, wifiAspm = 0;
+        PE_parse_boot_argn("wifi-wow", &wifiWow, sizeof wifiWow);
+        PE_parse_boot_argn("wifi-aspm", &wifiAspm, sizeof wifiAspm);
+        const bool enableWifiWake = (wifiWow != 0) || ((wifiAspm & 4u) != 0);
+        static const uint32_t kWakeSpisPower[1] = { 513u };              // SPMI arbiter (PMIC PON power key)
+        static const uint32_t kWakeSpisWifi[3]  = { 513u, 172u, 173u };  // + PCIe0 SPI 140/141 (QCA6490 MSI)
         auto nullRd = [](void *, uint32_t) -> uint32_t { return 0u; };
         auto nullWr = [](void *, uint32_t, uint32_t) -> void {};
         ss_mmio_t io = { nullptr, nullRd, nullWr };
         // M2/M3 keeps SS_F_OBSERVE: GIC already masks TLMM INTID 240, so zero TLMM writes are needed.
         ls_init(&gSleepState, io, SS_F_OBSERVE, sheng_buttons_sleep_check);
-        static const struct armcpu_sleep_board kBoard = {
+        if (enableWifiWake) ls_enable_wifi_wake(&gSleepState, 172u, 173u);
+        static struct armcpu_sleep_board kBoard = {
             []() {
                 ls_prepare(&gSleepState);
                 native_sleep_board_stats[1] = gSleepState.prepares;
@@ -283,17 +289,31 @@ void buttonsThread(void *, wait_result_t) {
                 native_sleep_board_stats[9] = gSleepState.stray_restore;
                 __asm__ volatile("dsb sy" ::: "memory");
             },
-            kWakeSpis, 1u, nullptr, 0u
+            kWakeSpisPower, 1u, nullptr, 0u
         };
+        if (enableWifiWake) {
+            kBoard.wake_spis = kWakeSpisWifi;
+            kBoard.wake_spi_count = 3u;
+        }
         if (&armcpu_sleep_register) {
             int rc = armcpu_sleep_register(&kBoard);
             native_sleep_board_stats[0] = (rc == 0) ? 1u : (uint32_t)(0x80000000u | (uint32_t)rc);
-            IOLog("liuqin-sleep: register wake_spis={513} obs=1 rc=%d\n", rc);
+            if (enableWifiWake) {
+                IOLog("liuqin-sleep: register wake_spis={513,172,173} wifi_wow=1 obs=1 rc=%d\n", rc);
+            } else {
+                IOLog("liuqin-sleep: register wake_spis={513} obs=1 rc=%d\n", rc);
+            }
         } else {
             native_sleep_board_stats[0] = 0x800000ffu;
         }
     }
+    uint32_t lastWifiWake = 0;
     for (;;) {
+        const uint32_t curWifiWake = gSleepState.wake_wifi;
+        if (curWifiWake != lastWifiWake) {
+            lastWifiWake = curWifiWake;
+            IOLog("liuqin-sleep: woke by wifi intid=%u total=%u\n", gSleepState.last_intid, curWifiWake);
+        }
         uint32_t mask = pressed();
         if (hallOk) {
             const int sample = (gHallLid.va[1] & 1u) == 0 ? 1 : 0;

@@ -30,6 +30,8 @@ void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
 int nw_wifi_firmware_error(void);
 unsigned nw_wifi_next_wait_ms(unsigned maximum) __attribute__((weak_import));
 int nw_wifi_apply_ps(int enable) __attribute__((weak_import));
+void nw_wifi_set_ipv4(const uint8_t ip4[4]) __attribute__((weak_import));
+int sheng_wifi_get_ipv4(uint8_t out_ip[4]) __attribute__((weak_import));
 int sheng_display_is_blanked(void) __attribute__((weak_import));
 int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks) __attribute__((weak_import));
 int sheng_modem_file_read(const char *relpath, uint8_t **out_data, size_t *out_size) __attribute__((weak_import));
@@ -777,11 +779,12 @@ void worker(void *,wait_result_t) {
             enable ? "ON" : "OFF", dbi.r(0x80) & 0xffffu, epAfter & 0xffffu, rpCap, epCap);
      }
     };
+    const unsigned aspmSel = aspmMode & 3u;
     const bool blanked = (&sheng_display_is_blanked != nullptr) && sheng_display_is_blanked() != 0;
-    if (net && aspmMode >= 2u && !aspmActive) applyAspmL1(true);
+    if (net && aspmSel >= 2u && !aspmActive) applyAspmL1(true);
     if (!blanked) {
      blankSince = 0;
-     if (aspmMode == 1u && aspmActive) applyAspmL1(false);
+     if (aspmSel == 1u && aspmActive) applyAspmL1(false);
      if (net && &nw_wifi_apply_ps != nullptr) {
       int r = nw_wifi_apply_ps(0);
       native_wifi_stats[13] = (r == 0) ? 0 : r;
@@ -789,9 +792,13 @@ void worker(void *,wait_result_t) {
     } else {
      if (!blankSince) blankSince = now();
      if (net && st.state == NW_STA_UP && (now() - blankSince) >= 2000 && &nw_wifi_apply_ps != nullptr) {
+      if (&nw_wifi_set_ipv4 != nullptr && &sheng_wifi_get_ipv4 != nullptr) {
+       uint8_t ip4[4] = {};
+       if (sheng_wifi_get_ipv4(ip4) == 0) nw_wifi_set_ipv4(ip4);
+      }
       int r = nw_wifi_apply_ps(1);
       native_wifi_stats[13] = (r == 0) ? 1 : r;
-      if (aspmMode == 1u && !aspmActive) applyAspmL1(true);
+      if (aspmSel == 1u && !aspmActive) applyAspmL1(true);
      }
     }
    }
