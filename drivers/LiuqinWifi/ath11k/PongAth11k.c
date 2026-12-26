@@ -189,6 +189,32 @@ int nw_wifi_apply_ps(int enable)
             arvif->ps = (bool)want;
             applied_sta_ps = want;
             lx_log(6, "ath11k: sta ps %s vdev=%u", want ? "enabled" : "disabled", arvif->vdev_id);
+            static bool logged_wow_caps;
+            const bool has_ka = test_bit(WMI_TLV_SERVICE_STA_KEEP_ALIVE, ar->ab->wmi_ab.svc_map);
+            if (!logged_wow_caps) {
+                logged_wow_caps = true;
+                lx_log(6, "ath11k: fw sleep caps wow=%d arpns=%d gtk=%d ka=%d",
+                       test_bit(WMI_TLV_SERVICE_WOW, ar->ab->wmi_ab.svc_map) ? 1 : 0,
+                       test_bit(WMI_TLV_SERVICE_ARPNS_OFFLOAD, ar->ab->wmi_ab.svc_map) ? 1 : 0,
+                       test_bit(WMI_TLV_SERVICE_GTK_OFFLOAD, ar->ab->wmi_ab.svc_map) ? 1 : 0,
+                       has_ka ? 1 : 0);
+            }
+            if (has_ka) {
+                struct wmi_sta_keepalive_arg ka = {0};
+                ka.vdev_id = arvif->vdev_id;
+                ka.enabled = 1;
+                ka.method = WMI_STA_KEEPALIVE_METHOD_NULL_FRAME;
+                ka.interval = want ? WMI_STA_KEEPALIVE_INTERVAL_DEFAULT
+                                   : WMI_STA_KEEPALIVE_INTERVAL_DISABLE;
+                int kr = ath11k_wmi_sta_keepalive(ar, &ka);
+                if (kr) {
+                    lx_log(4, "ath11k: sta keepalive %s failed vdev=%u ret=%d",
+                           want ? "enable" : "disable", arvif->vdev_id, kr);
+                } else {
+                    lx_log(6, "ath11k: sta keepalive %s vdev=%u interval=%u",
+                           want ? "enabled" : "disabled", arvif->vdev_id, ka.interval);
+                }
+            }
         }
     }
     mutex_unlock(&ar->conf_mutex);
